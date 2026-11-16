@@ -12,6 +12,11 @@
     background: #ffffff;
 }
 
+/* Session check on a refresh: no page of its own, just the app's background. */
+.zh-signin.is-quiet {
+    background: transparent;
+}
+
 .zh-signin__card {
     max-width: 420px;
     text-align: center;
