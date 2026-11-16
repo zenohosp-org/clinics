@@ -1,0 +1,72 @@
+/* ZenoHosp sign-in screen. The same file ships in every ZenoHosp app (the
+   look is the HMS one); change it in all apps together. Self-contained: it
+   uses no app tokens, so it looks identical everywhere. */
+.zh-signin {
+    box-sizing: border-box;
+    min-height: 100vh;
+    min-height: 100dvh;
+    padding: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #ffffff;
+}
+
+.zh-signin__card {
+    max-width: 420px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    align-items: center;
+}
+
+.zh-signin__spinner {
+    box-sizing: border-box;
+    width: 48px;
+    height: 48px;
+    border: 4px solid #10b981;
+    border-top-color: transparent;
+    border-radius: 999px;
+    animation: zh-signin-spin 800ms linear infinite;
+}
+
+@keyframes zh-signin-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .zh-signin__spinner {
+        animation-duration: 2400ms;
+    }
+}
+
+.zh-signin__error-icon {
+    width: 48px;
+    height: 48px;
+    background: #fee2e2;
+    color: #ef4444;
+    border-radius: 999px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.zh-signin__title {
+    margin: 0;
+    font-weight: 600;
+    color: #374151;
+    font-size: 15px;
+}
+
+.zh-signin__title.is-danger {
+    color: #ef4444;
+}
+
+.zh-signin__desc {
+    margin: 0;
+    font-size: 15px;
+    color: #9ca3af;
+}

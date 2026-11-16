@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
+import SignInScreen from "@/components/SignInScreen";
 
 const MAX_RETRIES = 3;
 const RETRY_DELAYS = [500, 1000, 2000]; // exponential backoff in ms
@@ -65,41 +66,7 @@ function SsoCallback() {
         }
     }, [searchParams, isLoading, user, navigate, refreshUser]);
 
-    if (error) {
-        return (
-            <div className="hms-sso">
-                <div className="hms-sso__card">
-                    <div className="hms-sso__error-icon">
-                        <svg
-                            className="w-5 h-5"
-                            fill="none"
-                            viewBox="0 0 24 24"
-                            stroke="currentColor"
-                        >
-                            <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                strokeWidth={2}
-                                d="M6 18L18 6M6 6l12 12"
-                            />
-                        </svg>
-                    </div>
-                    <p className="hms-sso__title is-danger">{error}</p>
-                    <p className="hms-sso__desc">Redirecting to login...</p>
-                </div>
-            </div>
-        );
-    }
-
-    return (
-        <div className="hms-sso">
-            <div className="hms-sso__card">
-                <div className="hms-sso__spinner" />
-                <p className="hms-sso__title">Completing sign-in...</p>
-                <p className="hms-sso__desc">Please wait while we set up your session.</p>
-            </div>
-        </div>
-    );
+    return <SignInScreen error={error} />;
 }
 
 export { SsoCallback as default };
