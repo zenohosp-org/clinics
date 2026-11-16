@@ -136,6 +136,7 @@ public class SecurityConfig {
                 "http://localhost:5177",
                 "https://*.onrender.com",
                 "https://*.vercel.app",
+                "https://directory.zenohosp.com",
                 "https://ot.zenohosp.com",
                 "https://pharmacy.zenohosp.com",
                 "https://api-pharmacy.zenohosp.com",
