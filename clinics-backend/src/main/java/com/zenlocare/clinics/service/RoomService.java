@@ -324,33 +324,29 @@ public class RoomService {
             throw new RuntimeException("Room does not belong to this hospital");
         }
 
-        Admission activeAdmission = admissionRepository.findByRoomIdAndStatus(roomId, AdmissionStatus.ADMITTED).orElse(null);
-        String patientName = activeAdmission != null && activeAdmission.getPatient() != null
-                ? activeAdmission.getPatient().getFirstName() + " " + activeAdmission.getPatient().getLastName()
-                : null;
-        String patientUhid = activeAdmission != null && activeAdmission.getPatient() != null ? activeAdmission.getPatient().getUhid() : null;
-
-        Room saved = room;
-
+        // Freeing a room is not a discharge. Marking the admission DISCHARGED here skipped the discharge
+        // gate (settled bill, pharmacy charges on the bill, death register), so an admitted patient's room
+        // is released only through AdmissionService.discharge.
         admissionRepository.findByRoomIdAndStatus(roomId, AdmissionStatus.ADMITTED)
-                .ifPresent(admission -> {
-                    admission.setStatus(AdmissionStatus.DISCHARGED);
-                    admission.setActualDischargeDate(LocalDateTime.now());
-                    admissionRepository.save(admission);
-                });
+                .ifPresent(a -> { throw occupied(a); });
 
         roomLogRepository.save(RoomLog.builder()
-                .room(saved)
-                .hospital(saved.getHospital())
+                .room(room)
+                .hospital(room.getHospital())
                 .event(RoomLogEvent.DEALLOCATED)
-                .roomNumber(saved.getRoomNumber())
-                .patientName(patientName)
-                .patientUhid(patientUhid)
+                .roomNumber(room.getRoomNumber())
                 .performedBy(performedBy)
                 .build());
 
-        // Active admission is now DISCHARGED; pass null so the DTO clears attender.
-        return RoomDto.fromEntity(saved, null, getRoomTypeConfig(saved.getRoomType(), hospitalId));
+        return RoomDto.fromEntity(room, null, getRoomTypeConfig(room.getRoomType(), hospitalId));
+    }
+
+    private static com.zenlocare.clinics.exception.ConflictException occupied(Admission a) {
+        String who = a.getPatient() != null
+                ? a.getPatient().getFirstName() + " " + a.getPatient().getLastName() : "A patient";
+        return new com.zenlocare.clinics.exception.ConflictException(who + " is admitted here ("
+                + a.getAdmissionNumber() + "). Discharge the patient from Admissions — the bill must be settled —"
+                + " instead of freeing the room.");
     }
 
     private RoomTypeConfig getRoomTypeConfig(String roomType, UUID hospitalId) {
@@ -369,30 +365,15 @@ public class RoomService {
             throw new RuntimeException("Bed does not belong to this hospital");
         }
 
-        Admission activeAdmission = admissionRepository.findByBedIdAndStatus(bedId, AdmissionStatus.ADMITTED).orElse(null);
-        String patientName = activeAdmission != null && activeAdmission.getPatient() != null
-                ? activeAdmission.getPatient().getFirstName() + " " + activeAdmission.getPatient().getLastName()
-                : null;
-        String patientUhid = activeAdmission != null && activeAdmission.getPatient() != null ? activeAdmission.getPatient().getUhid() : null;
-
-        // Close the bed's admission before clearing the bed — keeps the
-        // admission record + attender history intact.
+        // Same rule as deallocatePatient: an admitted patient's bed is released by discharge only.
         admissionRepository.findByBedIdAndStatus(bedId, AdmissionStatus.ADMITTED)
-                .ifPresent(a -> {
-                    a.setStatus(AdmissionStatus.DISCHARGED);
-                    a.setActualDischargeDate(LocalDateTime.now());
-                    admissionRepository.save(a);
-                });
-
-
+                .ifPresent(a -> { throw occupied(a); });
 
         roomLogRepository.save(RoomLog.builder()
                 .room(room)
                 .hospital(room.getHospital())
                 .event(RoomLogEvent.DEALLOCATED)
                 .roomNumber(room.getRoomNumber())
-                .patientName(patientName)
-                .patientUhid(patientUhid)
                 .performedBy(performedBy)
                 .build());
 

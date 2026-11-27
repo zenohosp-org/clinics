@@ -61,6 +61,30 @@ public interface InvoiceRepository extends JpaRepository<Invoice, UUID> {
     List<Invoice> findByPatientId(Integer patientId);
     List<Invoice> findByPatientIdOrderByCreatedAtDesc(Integer patientId);
     Invoice findByInvoiceNumber(String invoiceNumber);
+
+    /**
+     * Ward pharmacy bills and credit notes on this admission that no invoice line carries yet (see the HMS
+     * copy for the rationale); the discharge gate refuses while any exist.
+     */
+    @Query(value = """
+            SELECT COUNT(*) FROM pharmacy_bills pb
+            WHERE pb.hms_encounter_id = :admissionId
+              AND pb.hospital_id = :hospitalId
+              AND pb.bill_type IN ('HMS_CREDIT', 'HMS_CREDIT_NOTE')
+              AND pb.cancelled_at IS NULL
+              AND pb.hms_bill_line_id IS NULL
+              AND NOT EXISTS (
+                    SELECT 1 FROM invoice_items ii
+                    JOIN invoices i ON i.id = ii.invoice_id
+                    WHERE i.admission_id = :admissionId
+                      AND (i.status_id IS NULL OR i.status_id <> 4)
+                      AND ii.pharmacy_bill_id = pb.id)
+            """, nativeQuery = true)
+    long countWardPharmacyBillsNotOnInvoice(@Param("admissionId") UUID admissionId,
+                                            @Param("hospitalId") UUID hospitalId);
+
+    /** Idempotency lookup (IdempotentWrites): the bill a client's key already created in this hospital. */
+    Optional<Invoice> findByHospital_IdAndClientRequestId(UUID hospitalId, String clientRequestId);
     List<Invoice> findAllByAdmission_IdOrderByCreatedAtDesc(UUID admissionId);
 
     /** Bills a service line issued on its own for this stay (invoices.for_admission_id). */

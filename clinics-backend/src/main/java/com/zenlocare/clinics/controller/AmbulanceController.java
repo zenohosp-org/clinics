@@ -220,23 +220,20 @@ public class AmbulanceController {
             // admission), addAmbulanceItemToIpdInvoice returns false. Marking the booking
             // as merged anyway would cause the admit-time auto-merge to skip it later —
             // the ambulance charge would never reach the IPD bill.
+            // The charge goes on the bill of the patient's CURRENT admission only (false when the patient
+            // is not admitted — the admit-time merge picks the booking up then). No catch: this is one
+            // transaction with the status change, and a swallowed failure here only resurfaced as a
+            // rollback at commit.
             boolean isSameHospital = Boolean.TRUE.equals(b.getReachedToSameHospital());
             if (newStatus == AmbulanceBookingStatus.COMPLETED
                     && isSameHospital
                     && b.getPatient() != null
+                    && b.getCharge() != null
+                    && b.getCharge().signum() > 0
                     && !Boolean.TRUE.equals(b.getMergedToIpd())) {
-                try {
-                    String vehicleDesc = b.getVehicle() != null ? b.getVehicle().getVehicleNumber() : b.getVehicleNumber();
-                    String typeDesc    = b.getAmbulanceType() != null ? b.getAmbulanceType().getName() : "Ambulance";
-                    String description = typeDesc + (vehicleDesc != null ? " (" + vehicleDesc + ")" : "");
-                    boolean added = invoiceService.addAmbulanceItemToIpdInvoice(
-                            b.getPatient().getId(), b.getId(), b.getCharge(), description);
-                    if (added) b.setMergedToIpd(true);
-                    // else: leave mergedToIpd as-is — admit-time merge will pick it up
-                    // when the patient is actually admitted.
-                } catch (Exception ignored) {
-                    // Non-fatal: billing staff can add manually if auto-merge fails
-                }
+                boolean added = invoiceService.addAmbulanceItemToIpdInvoice(
+                        b.getPatient().getId(), b.getId(), b.getCharge(), InvoiceService.ambulanceDescription(b));
+                if (added) b.setMergedToIpd(true);
             }
 
             return ResponseEntity.ok(bookingRepo.save(b));
@@ -289,21 +286,15 @@ public class AmbulanceController {
             // case we DON'T flip mergedToIpd, so admit() will pick it up.
             if (saved.getPatient() != null
                     && saved.getStatus() == AmbulanceBookingStatus.COMPLETED
+                    && Boolean.TRUE.equals(saved.getReachedToSameHospital())
                     && saved.getCharge() != null
                     && saved.getCharge().signum() > 0
                     && !Boolean.TRUE.equals(saved.getMergedToIpd())) {
-                try {
-                    String vehicleDesc = saved.getVehicle() != null ? saved.getVehicle().getVehicleNumber() : saved.getVehicleNumber();
-                    String typeDesc    = saved.getAmbulanceType() != null ? saved.getAmbulanceType().getName() : "Ambulance";
-                    String description = typeDesc + (vehicleDesc != null ? " (" + vehicleDesc + ")" : "");
-                    boolean added = invoiceService.addAmbulanceItemToIpdInvoice(
-                            saved.getPatient().getId(), saved.getId(), saved.getCharge(), description);
-                    if (added) {
-                        saved.setMergedToIpd(true);
-                        bookingRepo.save(saved);
-                    }
-                } catch (Exception ignored) {
-                    // Non-fatal — admit-time auto-merge will retry, or staff can add manually.
+                boolean added = invoiceService.addAmbulanceItemToIpdInvoice(
+                        saved.getPatient().getId(), saved.getId(), saved.getCharge(), InvoiceService.ambulanceDescription(saved));
+                if (added) {
+                    saved.setMergedToIpd(true);
+                    bookingRepo.save(saved);
                 }
             }
             return ResponseEntity.ok(saved);

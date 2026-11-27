@@ -68,4 +68,12 @@ public interface PrescriptionReturnRequestRepository extends JpaRepository<Presc
             GROUP BY prr.prescriptionItem.id
             """)
     List<Object[]> sumPendingByItemIds(@Param("ids") java.util.Collection<UUID> ids);
+
+    /** Locked read for Pharmacy's confirm/reject callbacks, so two callbacks cannot settle the same return twice. */
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("SELECT prr FROM PrescriptionReturnRequest prr WHERE prr.id = :id")
+    java.util.Optional<PrescriptionReturnRequest> findByIdForUpdate(@org.springframework.data.repository.query.Param("id") UUID id);
+
+    /** Open returns on an admission — the discharge gate refuses while any exist. */
+    long countByAdmissionIdAndStatus(UUID admissionId, String status);
 }

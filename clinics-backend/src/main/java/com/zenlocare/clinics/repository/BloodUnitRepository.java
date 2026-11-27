@@ -17,18 +17,16 @@ public interface BloodUnitRepository extends JpaRepository<BloodUnit, UUID> {
     Optional<BloodUnit> findByHospital_IdAndBagNumber(UUID hospitalId, String bagNumber);
 
     /**
-     * Largest existing bag number for the hospital that matches `prefix%`.
-     * Used to compute the next sequence value when auto-generating bag
-     * numbers (callers pass e.g. "BG-2026-"). Returns null when none exist.
-     * Because the suffix is zero-padded, lexical MAX equals numeric MAX.
+     * Issues a bag exactly once: 1 when this call moved it from AVAILABLE/RESERVED to ISSUED, 0 when another
+     * request already did (or it is in no issuable state). The version is bumped with the status, so the
+     * caller refreshes its managed entity before writing the issuance fields.
      */
+    @org.springframework.data.jpa.repository.Modifying
     @Query("""
-        SELECT MAX(u.bagNumber) FROM BloodUnit u
-        WHERE u.hospital.id = :hospitalId
-          AND u.bagNumber LIKE CONCAT(:prefix, '%')
+        UPDATE BloodUnit u SET u.statusCode = 'ISSUED', u.version = u.version + 1
+        WHERE u.id = :id AND u.hospital.id = :hospitalId AND u.statusCode IN ('AVAILABLE', 'RESERVED')
         """)
-    String findMaxBagNumberWithPrefix(@Param("hospitalId") UUID hospitalId,
-                                      @Param("prefix") String prefix);
+    int claimForIssue(@Param("id") UUID id, @Param("hospitalId") UUID hospitalId);
 
     long countByHospital_Id(UUID hospitalId);
 

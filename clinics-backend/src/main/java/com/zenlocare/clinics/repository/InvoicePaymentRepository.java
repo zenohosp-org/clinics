@@ -21,7 +21,13 @@ public interface InvoicePaymentRepository extends JpaRepository<InvoicePayment, 
      * means at most one row matches; the Optional shape lets callers branch
      * cleanly on "already processed".
      */
-    java.util.Optional<InvoicePayment> findByClientRequestId(UUID clientRequestId);
+    /**
+     * Idempotency lookups (IdempotentWrites): the row a client's Idempotency-Key already created, scoped
+     * by the document the request named so one hospital's key can never surface another's row.
+     */
+    java.util.Optional<InvoicePayment> findByInvoice_IdAndClientRequestId(UUID invoiceId, String clientRequestId);
+
+    java.util.Optional<InvoicePayment> findByInvoice_Appointment_IdAndClientRequestId(UUID appointmentId, String clientRequestId);
 
     /**
      * Refund history feed for finance. Returns every negative-amount

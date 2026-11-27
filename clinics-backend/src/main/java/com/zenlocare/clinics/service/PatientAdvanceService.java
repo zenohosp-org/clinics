@@ -7,10 +7,15 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
+/**
+ * Patient advances (money received before the bill). Every write here JOINS the caller's transaction:
+ * an advance, its receipt number and its ledger entry are one commit, and a bill that settles against
+ * advances marks them applied in the bill's own transaction — nothing runs in REQUIRES_NEW, nothing is
+ * caught and logged.
+ */
 @Transactional(readOnly = true)
 @Service
 @RequiredArgsConstructor
@@ -20,8 +25,8 @@ public class PatientAdvanceService {
     private final PatientRepository patientRepository;
     private final HospitalRepository hospitalRepository;
     private final AdmissionRepository admissionRepository;
-    private final BankAccountRepository bankAccountRepository;
-    private final BankTransactionRepository bankTransactionRepository;
+    private final BankLedgerService bankLedgerService;
+    private final HmsNumbers numbers;
 
     // Called from PatientService when patient is registered and advance is collected
     @Transactional
@@ -32,7 +37,6 @@ public class PatientAdvanceService {
         Hospital hospital = hospitalRepository.findById(hospitalId)
                 .orElseThrow(() -> new RuntimeException("Hospital not found"));
 
-        String receiptNumber = generateReceiptNumber(patient);
         PatientAdvance advance = PatientAdvance.builder()
                 .hospital(hospital)
                 .patient(patient)
@@ -40,21 +44,37 @@ public class PatientAdvanceService {
                 .paymentMethod(paymentMethod)
                 .source(PatientAdvanceSource.REGISTRATION)
                 .notes(notes)
-                .receiptNumber(receiptNumber)
+                .receiptNumber(numbers.receiptNumber(hospital))
                 .build();
         return patientAdvanceRepository.save(advance);
     }
 
-    // Called from BillingController when admission advance is collected at Step 4
+    /**
+     * An admission advance collected at the desk. {@code clientRequestId} is the client's Idempotency-Key:
+     * stored on the row under a unique index, so a retried request returns this advance (via
+     * IdempotentWrites in the controller) instead of collecting twice.
+     */
     @Transactional
     public PatientAdvance createAdmissionAdvance(UUID admissionId, BigDecimal amount,
                                                   String paymentMethod, UUID bankAccountId,
-                                                  String notes, String collectedBy) {
+                                                  String notes, String collectedBy, String clientRequestId) {
+        if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new com.zenlocare.clinics.exception.BadRequestException("Advance amount must be positive");
+        }
         Admission admission = admissionRepository.findById(admissionId)
                 .orElseThrow(() -> new RuntimeException("Admission not found"));
+        if (admission.getStatus() != AdmissionStatus.ADMITTED) {
+            throw new com.zenlocare.clinics.exception.ConflictException(
+                    "Advances can only be collected on an active admission");
+        }
         Patient patient = admission.getPatient();
+        UUID hospitalId = admission.getHospital().getId();
+        // Before the advance is saved: it must not name an account that is unknown or another hospital's.
+        if (bankAccountId != null) {
+            bankLedgerService.requireAccount(bankAccountId, hospitalId);
+        }
 
-        String receiptNumber = generateReceiptNumber(patient);
+        String receiptNumber = numbers.receiptNumber(admission.getHospital());
         PatientAdvance advance = PatientAdvance.builder()
                 .hospital(admission.getHospital())
                 .patient(patient)
@@ -66,21 +86,27 @@ public class PatientAdvanceService {
                 .notes(notes)
                 .receiptNumber(receiptNumber)
                 .collectedBy(collectedBy)
+                .clientRequestId(clientRequestId)
                 .build();
         PatientAdvance saved = patientAdvanceRepository.save(advance);
 
-        if (bankAccountId != null && amount != null && amount.compareTo(BigDecimal.ZERO) > 0) {
-            creditBankAccount(bankAccountId, amount,
-                    "Advance — " + receiptNumber, admission.getHospital().getId());
+        // Same transaction as the advance: a ledger failure refuses the receipt instead of leaving an
+        // advance that looks banked with no entry behind it.
+        if (bankAccountId != null) {
+            bankLedgerService.creditAdvance(bankAccountId, hospitalId, saved.getId(), receiptNumber, amount);
         }
         return saved;
     }
 
-    // Auto-link any floating registration advances to this admission when patient is admitted
-    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    /**
+     * Links the patient's floating registration advances to a new admission. Joins the admission's
+     * transaction: it must see the uncommitted admission (a REQUIRES_NEW transaction could not, so
+     * registration advances never reached IPD bills), and if linking fails the admission fails with it.
+     */
+    @Transactional
     public void linkRegistrationAdvancesToAdmission(Integer patientId, UUID admissionId) {
-        Admission admission = admissionRepository.findById(admissionId).orElse(null);
-        if (admission == null) return;
+        Admission admission = admissionRepository.findById(admissionId)
+                .orElseThrow(() -> new RuntimeException("Admission not found"));
         List<PatientAdvance> floating = patientAdvanceRepository
                 .findByPatient_IdAndAdmission_IdIsNullAndAppliedFalse(patientId);
         floating.forEach(a -> {
@@ -104,45 +130,23 @@ public class PatientAdvanceService {
     }
 
     /**
-     * Mark patient advances as applied to a finalized invoice. Called from
-     * InvoiceService.collectPayment / collectAndSave whenever a payment fully
-     * settles an IPD invoice that had an advance adjustment.
+     * Marks the admission's advances as applied to a settled invoice, oldest first, up to
+     * {@code appliedTotal}. Joins the invoice's transaction and row-locks the advances in a fixed order
+     * (FOR UPDATE), so two bills settling at once take turns and a failure rolls the settlement back.
      *
-     * Old version had two correctness bugs:
-     *   1. Used `adv.getAmount()` (the original advance amount) instead of the
-     *      remaining balance, so two invoices drawing on the same advance would
-     *      each see the full advance available — silently losing the first
-     *      invoice's claim when the second wrote over `appliedAmount`.
-     *   2. No idempotency on the same-invoice-twice case (e.g. a network retry
-     *      from the UI). A second call would re-walk the unapplied advances and
-     *      overwrite the bookkeeping with the same numbers — usually harmless
-     *      on identical args but masking a logic bug if amounts ever differed.
-     *
-     * New version:
-     *   - Computes available = amount - already-applied. Skips fully-consumed
-     *     advances (defensive — query already filters applied=true).
-     *   - Skips advances whose appliedInvoiceId already points at THIS invoice
-     *     — they're "this invoice's share already booked." Same-invoice retry
-     *     is now a no-op.
-     *   - Accumulates appliedAmount across multiple invoices instead of
-     *     overwriting, so partial applications are tracked correctly.
-     *   - Sets applied=true only when an advance is fully consumed.
-     *
-     * REQUIRES_NEW so any failure here can't poison the caller's transaction.
+     * <p>Bookkeeping: {@code available = amount − appliedAmount}; an advance already booked against THIS
+     * invoice is skipped (a retry is a no-op); {@code applied} becomes true only when fully consumed.
+     * Refuses when the invoice's advance exceeds what the admission's advances still hold.
      */
-    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    @Transactional
     public void markAdvancesApplied(UUID admissionId, UUID invoiceId, BigDecimal appliedTotal) {
         if (appliedTotal == null || appliedTotal.compareTo(BigDecimal.ZERO) <= 0) return;
 
-        List<PatientAdvance> advances = patientAdvanceRepository.findByAdmission_IdAndAppliedFalse(admissionId);
+        List<PatientAdvance> advances = patientAdvanceRepository.findUnappliedForUpdate(admissionId);
         BigDecimal remaining = appliedTotal;
 
         for (PatientAdvance adv : advances) {
             if (remaining.compareTo(BigDecimal.ZERO) <= 0) break;
-
-            // Idempotency — if this advance was last booked against the same
-            // invoice, don't touch it. Re-invocations of markAdvancesApplied
-            // (e.g. a retry after a network blip) become safe no-ops.
             if (invoiceId.equals(adv.getAppliedInvoiceId())) continue;
 
             BigDecimal advAmount     = adv.getAmount()        != null ? adv.getAmount()        : BigDecimal.ZERO;
@@ -156,6 +160,15 @@ public class PatientAdvanceService {
             adv.setApplied(adv.getAppliedAmount().compareTo(advAmount) >= 0);
             patientAdvanceRepository.save(adv);
             remaining = remaining.subtract(use);
+        }
+        // A re-save of a bill whose advances are already fully applied finds nothing left — that is fine.
+        boolean bookedBefore = remaining.compareTo(BigDecimal.ZERO) > 0
+                && patientAdvanceRepository.findByAdmission_Id(admissionId).stream()
+                        .anyMatch(a -> invoiceId.equals(a.getAppliedInvoiceId()));
+        if (remaining.compareTo(BigDecimal.ZERO) > 0 && !bookedBefore) {
+            throw new com.zenlocare.clinics.exception.ConflictException(
+                    "The bill applies ₹" + appliedTotal + " of advances but the admission's advances have only ₹"
+                            + appliedTotal.subtract(remaining) + " left to apply. Reload the bill and try again.");
         }
     }
 
@@ -172,29 +185,6 @@ public class PatientAdvanceService {
                 .collectedBy(a.getCollectedBy())
                 .createdAt(a.getCreatedAt())
                 .build();
-    }
-
-    private String generateReceiptNumber(Patient patient) {
-        long seq = patientAdvanceRepository.countByPatient_Id(patient.getId()) + 1;
-        // Strip embedded hospital prefix from UHID so the receipt has the hospital code
-        // at the START exactly once: "1001-ADV-{14digits}-001"
-        return HospitalIdPrefix.of(patient.getHospital())
-                + "ADV-"
-                + HospitalIdPrefix.stripHospitalPrefix(patient.getUhid())
-                + "-" + String.format("%03d", seq);
-    }
-
-    private void creditBankAccount(UUID bankAccountId, BigDecimal amount, String description, UUID hospitalId) {
-        bankAccountRepository.findById(bankAccountId).ifPresent(account -> {
-            bankTransactionRepository.save(BankTransaction.builder()
-                    .hospitalId(hospitalId)
-                    .bankAccountId(bankAccountId)
-                    .amount(amount)
-                    .type("CREDIT")
-                    .description(description)
-                    .transactionDate(LocalDateTime.now())
-                    .build());
-        });
     }
 
     // DTO returned by API

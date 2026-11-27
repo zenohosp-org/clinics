@@ -18,6 +18,17 @@ public interface PatientRepository extends JpaRepository<Patient, Integer> {
 
     Optional<Patient> findByIdAndHospitalId(Integer patientId, UUID hospitalId);
 
+    /**
+     * Claims the one-time registration fee for a patient: 1 when this call flipped the flag (the caller
+     * charges the fee), 0 when it was already charged. One atomic statement, so two bills created at once
+     * cannot both add the line. Bumps the version, so a stale Patient save elsewhere fails instead of
+     * writing the old flag back; callers refresh their managed Patient afterwards.
+     */
+    @org.springframework.data.jpa.repository.Modifying
+    @org.springframework.data.jpa.repository.Query(value = "UPDATE patients SET registration_fee_paid = true, version = version + 1 "
+            + "WHERE patient_id = :id AND COALESCE(registration_fee_paid, false) = false", nativeQuery = true)
+    int claimRegistrationFee(@org.springframework.data.repository.query.Param("id") Integer patientId);
+
     long countByHospitalId(UUID hospitalId);
 
     @org.springframework.data.jpa.repository.Query("SELECT COUNT(p) FROM Patient p WHERE p.hospital.id = :hid AND CAST(p.createdAt AS date) = CURRENT_DATE")

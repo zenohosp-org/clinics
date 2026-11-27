@@ -44,45 +44,50 @@ public class InvoiceService {
     private final AdmissionRepository admissionRepository;
     private final AppointmentRepository appointmentRepository;
     private final SpecializationRepository specializationRepository;
-    private final BankAccountRepository bankAccountRepository;
-    private final BankTransactionRepository bankTransactionRepository;
     private final PatientAdvanceService patientAdvanceService;
     private final InvoicePaymentRepository invoicePaymentRepository;
     private final BankLedgerService bankLedgerService;
     private final PatientServiceRepository patientServiceRepository;
     private final AmbulanceBookingRepository ambulanceBookingRepository;
     private final BillingUnits billingUnits;
+    private final HmsNumbers numbers;
+    private final jakarta.persistence.EntityManager entityManager;
 
+    /**
+     * Claims the patient's one-time registration fee for the bill being written: true when THIS call is
+     * the one that charges it. One conditional UPDATE (PatientRepository.claimRegistrationFee), so two
+     * bills created at once can never both add the line; the managed Patient is refreshed so its flag and
+     * version match the row.
+     */
+    private boolean claimRegistrationFee(Patient patient) {
+        boolean claimed = patientRepository.claimRegistrationFee(patient.getId()) == 1;
+        if (claimed && entityManager != null && entityManager.contains(patient)) entityManager.refresh(patient);
+        return claimed;
+    }
+
+    /**
+     * A bill created from the billing screen or by a peer app (OTM's walk-in push). The internal invoice
+     * number is assigned here from the hospital's counter; a number the client sends is ignored. Retries
+     * are deduplicated by {@code clientRequestId} (the Idempotency-Key, stored on the row under a unique
+     * index and replayed by IdempotentWrites in the controller), never by the number.
+     */
     @Transactional
-    public Invoice createInvoice(InvoiceRequest request) {
-        // Idempotency by invoiceNumber. External callers (OTM's walk-in invoice
-        // push) retry after network timeouts — if the first attempt actually
-        // persisted, the retry must return the existing invoice, not fail on the
-        // unique constraint forever. Only a true retry qualifies: same patient
-        // and same total. A different invoice colliding on the number is a
-        // caller bug and still fails loudly.
-        if (request.getInvoiceNumber() != null) {
-            Invoice existing = invoiceRepository.findByInvoiceNumber(request.getInvoiceNumber());
-            if (existing != null) {
-                boolean samePatient = existing.getPatient() != null
-                        && existing.getPatient().getId().equals(request.getPatientId());
-                boolean sameTotal = existing.getTotal() != null && request.getTotal() != null
-                        && existing.getTotal().compareTo(request.getTotal()) == 0;
-                if (samePatient && sameTotal) {
-                    return existing;
-                }
-                throw new RuntimeException("Invoice number already exists with different details: "
-                        + request.getInvoiceNumber());
-            }
-        }
-
+    public Invoice createInvoice(InvoiceRequest request, String clientRequestId) {
         Hospital hospital = hospitalRepository.findById(request.getHospitalId())
                 .orElseThrow(() -> new RuntimeException("Hospital not found"));
         Patient patient = patientRepository.findById(request.getPatientId())
                 .orElseThrow(() -> new RuntimeException("Patient not found"));
+        if (patient.getHospital() == null || !hospital.getId().equals(patient.getHospital().getId())) {
+            throw new RuntimeException("Patient does not belong to this hospital");
+        }
+        boolean paidIntoBank = InvoiceStatus.PAID.equals(request.getStatus()) && request.getBankAccountId() != null;
+        if (paidIntoBank) {
+            bankLedgerService.requireAccount(request.getBankAccountId(), hospital.getId());
+        }
 
         Invoice invoice = Invoice.builder()
-                .invoiceNumber(request.getInvoiceNumber())
+                .invoiceNumber(numbers.invoiceNumber(hospital))
+                .clientRequestId(clientRequestId)
                 .hospital(hospital)
                 .patient(patient)
                 .subtotal(request.getSubtotal())
@@ -127,10 +132,7 @@ public class InvoiceService {
             // Staff-built invoice with a REGISTRATION line manually added → mark the
             // patient registered so the auto-flow won't add another one later.
             boolean hasReg = items.stream().anyMatch(i -> "REGISTRATION".equals(i.getItemType()));
-            if (hasReg && !Boolean.TRUE.equals(patient.getRegistrationFeePaid())) {
-                patient.setRegistrationFeePaid(true);
-                patientRepository.save(patient);
-            }
+            if (hasReg) claimRegistrationFee(patient);
         }
 
         Invoice saved = invoiceRepository.save(invoice);
@@ -150,9 +152,12 @@ public class InvoiceService {
                     }));
         }
 
-        // If paid immediately, credit the selected bank account
-        if (InvoiceStatus.PAID.equals(saved.getStatus()) && request.getBankAccountId() != null) {
-            creditBankAccount(request.getBankAccountId(), saved);
+        // If paid immediately, credit the selected bank account in this transaction. The bill has no payment
+        // rows, so its total is money nothing else has recorded.
+        if (paidIntoBank && saved.getTotal() != null && saved.getTotal().signum() > 0) {
+            invoiceRepository.flush();
+            bankLedgerService.creditPaymentRequired(request.getBankAccountId(), saved, saved.getTotal(),
+                    "Invoice payment — " + saved.getInvoiceNumber());
         }
 
         return saved;
@@ -162,8 +167,13 @@ public class InvoiceService {
     public Invoice markAsPaid(UUID invoiceId, UUID bankAccountId, User user) {
         Invoice invoice = invoiceRepository.findById(invoiceId)
                 .orElseThrow(() -> new RuntimeException("Invoice not found"));
+        // Already in the state asked for: a retried or repeated "Mark as paid" is a no-op that returns
+        // the bill (nothing is credited twice — the check below finds nothing unrecorded).
         if (InvoiceStatus.PAID.equals(invoice.getStatus()) || InvoiceStatus.SETTLED.equals(invoice.getStatus())) {
-            throw new RuntimeException("Invoice is already paid");
+            return invoice;
+        }
+        if (bankAccountId != null) {
+            bankLedgerService.requireAccount(bankAccountId, BankLedgerService.hospitalIdOf(invoice));
         }
         // Refuse to flip status unless the money to cover it is actually present.
         // Old behaviour: this endpoint blindly set SETTLED — a stray click on the
@@ -184,51 +194,58 @@ public class InvoiceService {
         invoice.setUpdatedAt(LocalDateTime.now());
         invoice.setUpdatedBy(user);
         Invoice saved = invoiceRepository.save(invoice);
-        if (bankAccountId != null) {
-            creditBankAccount(bankAccountId, saved);
+        // The money that covers this bill reached the ledger when it was received: a payment credits
+        // the bank as it is collected, an advance at its receipt. Crediting the bill's total here
+        // booked it a second time. Only an amount nothing has recorded may be credited — and the
+        // check above leaves none.
+        BigDecimal unrecorded = unrecordedAmount(saved);
+        if (bankAccountId != null && unrecorded.signum() > 0) {
+            bankLedgerService.creditPaymentRequired(bankAccountId, saved, unrecorded,
+                    "Invoice payment — " + saved.getInvoiceNumber());
         }
         return saved;
     }
 
-    @Transactional
-    public InvoiceDTO collectPayment(UUID invoiceId, BigDecimal amount, String paymentMethod,
-                                     UUID bankAccountId, String collectedBy, User user) {
-        // Default (counter/OPD/IPD) collection keeps the isolated REQUIRES_NEW ledger
-        // write with a log-only catch — see the atomicLedger=false branch below.
-        return collectPayment(invoiceId, amount, paymentMethod, bankAccountId, collectedBy, user, false);
+    /** What of the bill's total neither a payment nor the advance applied has recorded; never negative. */
+    static BigDecimal unrecordedAmount(Invoice invoice) {
+        BigDecimal paid    = invoice.getPaidAmount()      != null ? invoice.getPaidAmount()      : BigDecimal.ZERO;
+        BigDecimal advance = invoice.getAdvanceAdjusted() != null ? invoice.getAdvanceAdjusted() : BigDecimal.ZERO;
+        BigDecimal total   = invoice.getTotal()           != null ? invoice.getTotal()           : BigDecimal.ZERO;
+        return total.subtract(paid).subtract(advance).max(BigDecimal.ZERO);
     }
 
     /**
-     * As above, but {@code atomicLedger} controls how the bank CREDIT is written.
-     * false (default/counter): isolated REQUIRES_NEW write, log-only catch — a
-     * ledger failure can't roll back the payment. true (claim settlement): the
-     * ledger write JOINS this transaction and its failure propagates, so the
-     * settlement, its InvoicePayment, the invoice status change and the bank
-     * CREDIT all commit or roll back together. Sprint 2b §1 scoped the atomic
-     * variant to claim settlement only; the counter path's gap is tracked in
-     * docs/schemas/KNOWN_RECONCILIATION_GAPS.md (#1).
+     * What the patient is owed back on this bill: what its payments and the advance applied cover beyond
+     * the total. Never more than was paid on the bill itself, because a refund is a negative payment on
+     * it; an advance the bill did not need is not this bill's to refund.
+     */
+    public static BigDecimal refundable(Invoice invoice) {
+        BigDecimal paid    = invoice.getPaidAmount()      != null ? invoice.getPaidAmount()      : BigDecimal.ZERO;
+        BigDecimal advance = invoice.getAdvanceAdjusted() != null ? invoice.getAdvanceAdjusted() : BigDecimal.ZERO;
+        BigDecimal total   = invoice.getTotal()           != null ? invoice.getTotal()           : BigDecimal.ZERO;
+        return paid.add(advance).subtract(total).min(paid).max(BigDecimal.ZERO);
+    }
+
+    /**
+     * Records a payment on a bill. ONE transaction: the payment row, the bill's paid amount and status,
+     * the advances it settles and the bank CREDIT commit or roll back together — nothing is isolated in
+     * REQUIRES_NEW and nothing is caught and logged. {@code clientRequestId} is the client's
+     * Idempotency-Key (a deterministic id for peer paths such as claim settlement); it is stored on the
+     * payment row under a unique index so a retry returns the first result (IdempotentWrites).
      */
     @Transactional
     public InvoiceDTO collectPayment(UUID invoiceId, BigDecimal amount, String paymentMethod,
-                                     UUID bankAccountId, String collectedBy, User user,
-                                     boolean atomicLedger) {
+                                     UUID bankAccountId, String collectedBy, User user, String clientRequestId) {
         Invoice invoice = invoiceRepository.findById(invoiceId)
                 .orElseThrow(() -> new RuntimeException("Invoice not found"));
         if (InvoiceStatus.PAID.equals(invoice.getStatus()) || InvoiceStatus.SETTLED.equals(invoice.getStatus())) {
             throw new RuntimeException("Invoice is already fully paid");
         }
-        // Guard against negative / zero / overpayment. Overpayment was previously
-        // accepted silently and would push paidAmount > total without an error,
-        // confusing the discharge gate and ledger reconciliation.
-        if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
-            throw new RuntimeException("Payment amount must be positive");
-        }
-        BigDecimal alreadyPaid = invoice.getPaidAmount() != null ? invoice.getPaidAmount() : BigDecimal.ZERO;
-        BigDecimal alreadyAdvance = invoice.getAdvanceAdjusted() != null ? invoice.getAdvanceAdjusted() : BigDecimal.ZERO;
-        BigDecimal invTotal = invoice.getTotal() != null ? invoice.getTotal() : BigDecimal.ZERO;
-        BigDecimal remaining = invTotal.subtract(alreadyPaid).subtract(alreadyAdvance);
-        if (amount.compareTo(remaining) > 0) {
-            throw new RuntimeException("Payment ₹" + amount + " exceeds outstanding balance ₹" + remaining);
+        requirePayable(invoice, amount);
+        // Before anything is written: a payment must not be recorded against an account that is unknown
+        // or another hospital's.
+        if (bankAccountId != null) {
+            bankLedgerService.requireAccount(bankAccountId, BankLedgerService.hospitalIdOf(invoice));
         }
 
         InvoicePayment payment = InvoicePayment.builder()
@@ -237,6 +254,7 @@ public class InvoiceService {
                 .paymentMethod(paymentMethod)
                 .bankAccountId(bankAccountId)
                 .collectedBy(collectedBy)
+                .clientRequestId(clientRequestId)
                 .build();
         payment.setCollectedByUser(user);
         invoicePaymentRepository.save(payment);
@@ -257,58 +275,26 @@ public class InvoiceService {
                 : (isIpd ? InvoiceStatus.UNSETTLED : InvoiceStatus.PARTIAL));
 
         if (fullyPaid && isIpd && advance.compareTo(BigDecimal.ZERO) > 0) {
-            try {
-                patientAdvanceService.markAdvancesApplied(
-                        invoice.getAdmission().getId(), invoice.getId(), advance);
-            } catch (Exception e) {
-                // REQUIRES_NEW on markAdvancesApplied — its failure can't roll back the
-                // invoice update, but reconciliation will be off until we re-apply
-                // manually. Log loudly so it shows up in monitoring.
-                log.error("markAdvancesApplied failed for invoice {} admission {} (advance ₹{}): {}",
-                        invoice.getId(), invoice.getAdmission().getId(), advance, e.getMessage(), e);
-            }
+            patientAdvanceService.markAdvancesApplied(invoice.getAdmission().getId(), invoice.getId(), advance);
         }
 
         if (bankAccountId != null) {
-            if (atomicLedger) {
-                // Claim-settlement path: the ledger write joins THIS transaction and
-                // its failure propagates on purpose. No catch — a failed bank credit
-                // must roll the whole settlement back (InvoicePayment, invoice status,
-                // and the SETTLED claim + its events in the caller's transaction), so
-                // money can never land in one place without the other.
-                bankLedgerService.creditPaymentRequired(bankAccountId, amount,
-                        "Payment — " + invoice.getInvoiceNumber(), invoice.getInvoiceNumber(), invoice.getId());
-            } else {
-                try { bankLedgerService.creditPayment(bankAccountId, amount,
-                        "Payment — " + invoice.getInvoiceNumber(), invoice.getInvoiceNumber(), invoice.getId());
-                } catch (Exception e) {
-                    // Bank ledger is REQUIRES_NEW; failing here leaves the invoice marked
-                    // paid but no corresponding bank credit row. Surface clearly so ops
-                    // can backfill the ledger entry rather than silently shipping a
-                    // reconciliation gap. (Counter path only — see KNOWN_RECONCILIATION_GAPS #1.)
-                    log.error("Bank ledger credit failed for invoice {} amount ₹{} on account {}: {}",
-                            invoice.getId(), amount, bankAccountId, e.getMessage(), e);
-                }
-            }
+            bankLedgerService.creditPaymentRequired(bankAccountId, invoice, amount,
+                    "Payment — " + invoice.getInvoiceNumber());
         }
 
         return toDTO(invoiceRepository.save(invoice));
     }
 
-    private void creditBankAccount(UUID bankAccountId, Invoice invoice) {
-        bankAccountRepository.findById(bankAccountId).ifPresent(account -> {
-            bankTransactionRepository.save(BankTransaction.builder()
-                    .hospitalId(account.getHospitalId())
-                    .bankAccountId(bankAccountId)
-                    .amount(invoice.getTotal())
-                    .type("CREDIT")
-                    .description("Invoice payment — " + invoice.getInvoiceNumber())
-                    .referenceNo(invoice.getInvoiceNumber())
-                    .relatedEntityId(invoice.getId())
-                    .relatedEntityType("INVOICE")
-                    .transactionDate(LocalDateTime.now())
-                    .build());
-        });
+    /** A payment must be positive and no more than what the bill still owes (total − paid − advance). */
+    static void requirePayable(Invoice invoice, BigDecimal amount) {
+        if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new RuntimeException("Payment amount must be positive");
+        }
+        BigDecimal remaining = unrecordedAmount(invoice);
+        if (amount.compareTo(remaining) > 0) {
+            throw new RuntimeException("Payment ₹" + amount + " exceeds outstanding balance ₹" + remaining);
+        }
     }
 
     @org.springframework.transaction.annotation.Transactional(readOnly = true)
@@ -360,7 +346,7 @@ public class InvoiceService {
         // Patient.registrationFeePaid is the canonical signal; once true it never resets.
         Optional<BigDecimal> regFeeOpt = findRegistrationFee(hospitalId);
         BigDecimal regFee = regFeeOpt.orElse(null);
-        boolean addReg = regFee != null && !Boolean.TRUE.equals(patient.getRegistrationFeePaid());
+        boolean addReg = regFee != null && claimRegistrationFee(patient);
         // Strip embedded hospital prefix from admissionNumber so the invoice number has the
         // hospital code at the START exactly once: e.g. "1001-IPD-ADM-2026-0001"
         Invoice admissionInvoice = Invoice.builder()
@@ -385,8 +371,6 @@ public class InvoiceService {
                     .unitPrice(regFee)
                     .totalPrice(regFee)
                     .build())));
-            patient.setRegistrationFeePaid(true);
-            patientRepository.save(patient);
         }
         invoiceRepository.save(admissionInvoice);
     }
@@ -434,8 +418,7 @@ public class InvoiceService {
             BigDecimal newSubtotal = invoice.getSubtotal().add(fee);
             // Add one-time registration fee if this patient has never been charged it
             Optional<BigDecimal> regFeeOptE = findRegistrationFee(appt.getHospital().getId());
-            if (regFeeOptE.isPresent()
-                    && !Boolean.TRUE.equals(appt.getPatient().getRegistrationFeePaid())) {
+            if (regFeeOptE.isPresent() && claimRegistrationFee(appt.getPatient())) {
                 BigDecimal regFee = regFeeOptE.get();
                 invoice.getItems().add(InvoiceItem.builder()
                         .invoice(invoice)
@@ -446,8 +429,6 @@ public class InvoiceService {
                         .totalPrice(regFee)
                         .build());
                 newSubtotal = newSubtotal.add(regFee);
-                appt.getPatient().setRegistrationFeePaid(true);
-                patientRepository.save(appt.getPatient());
             }
             invoice.setSubtotal(newSubtotal);
             invoice.setTotal(newSubtotal.add(invoice.getTax() != null ? invoice.getTax() : BigDecimal.ZERO)
@@ -489,8 +470,7 @@ public class InvoiceService {
                         .build());
                 // Add one-time registration fee if this patient has never been charged it
                 Optional<BigDecimal> regFeeOptN = findRegistrationFee(appt.getHospital().getId());
-                if (regFeeOptN.isPresent()
-                        && !Boolean.TRUE.equals(appt.getPatient().getRegistrationFeePaid())) {
+                if (regFeeOptN.isPresent() && claimRegistrationFee(appt.getPatient())) {
                     BigDecimal regFee = regFeeOptN.get();
                     newItems.add(InvoiceItem.builder()
                             .invoice(invoice)
@@ -502,8 +482,6 @@ public class InvoiceService {
                             .build());
                     invoice.setSubtotal(fee.add(regFee));
                     invoice.setTotal(fee.add(regFee));
-                    appt.getPatient().setRegistrationFeePaid(true);
-                    patientRepository.save(appt.getPatient());
                 }
                 invoice.setItems(newItems);
                 invoiceRepository.save(invoice);
@@ -544,9 +522,10 @@ public class InvoiceService {
     public void updateEstimatedTotal(UUID invoiceId, BigDecimal estimatedTotal) {
         invoiceRepository.findById(invoiceId).ifPresent(invoice -> {
             if (InvoiceStatus.PAID.equals(invoice.getStatus()) || InvoiceStatus.SETTLED.equals(invoice.getStatus())) return;
-            BigDecimal safe = estimatedTotal != null ? estimatedTotal : BigDecimal.ZERO;
-            invoice.setTotal(safe);
-            invoice.setUpdatedAt(LocalDateTime.now());
+            // estimated_total ONLY: the bill's total is computed by the server from its lines and is never
+            // written by the browser or a scheduler.
+            BigDecimal safe = estimatedTotal != null ? estimatedTotal.max(BigDecimal.ZERO) : BigDecimal.ZERO;
+            invoice.setEstimatedTotal(safe.setScale(2, java.math.RoundingMode.HALF_UP));
             invoiceRepository.save(invoice);
         });
     }
@@ -594,13 +573,14 @@ public class InvoiceService {
      * ward return generated a HMS_CREDIT_NOTE that dropped the invoice total
      * below {@code paid_amount}, but the same path works for any overpayment.
      *
-     * Idempotency: every call MUST supply {@code clientRequestId}. If an
-     * {@code InvoicePayment} with that id already exists we short-circuit and
-     * return the existing row instead of double-debiting the bank account.
+     * Idempotency: every call MUST supply {@code clientRequestId} (the Idempotency-Key header, or the
+     * body's clientRequestId for Finance). It is stored on the refund row under a unique index; the
+     * controller replays an existing row through IdempotentWrites instead of double-debiting the bank.
      *
      * Validation:
-     *  - amount must be > 0 and ≤ (paid_amount − net_total) — i.e. cannot
-     *    refund more than the actual overpayment.
+     *  - amount must be > 0 and ≤ the overpayment ({@link #refundable}: what
+     *    payments and the advance applied cover beyond the net total) — i.e.
+     *    cannot refund more than the actual overpayment.
      *  - non-cash refunds must supply a bank account that belongs to the
      *    invoice's hospital.
      *
@@ -608,7 +588,7 @@ public class InvoiceService {
      */
     @Transactional
     public InvoicePayment issueRefund(UUID invoiceId,
-                                      UUID clientRequestId,
+                                      String clientRequestId,
                                       BigDecimal amount,
                                       String paymentMethod,
                                       UUID bankAccountId,
@@ -624,17 +604,12 @@ public class InvoiceService {
             throw new com.zenlocare.clinics.exception.BadRequestException(
                     "paymentMethod is required");
 
-        // Idempotent replay — return the existing refund row.
-        var existing = invoicePaymentRepository.findByClientRequestId(clientRequestId);
-        if (existing.isPresent()) return existing.get();
-
         Invoice invoice = invoiceRepository.findById(invoiceId)
                 .orElseThrow(() -> new com.zenlocare.clinics.exception.ResourceNotFoundException(
                         "Invoice not found"));
 
         BigDecimal paid = invoice.getPaidAmount() != null ? invoice.getPaidAmount() : BigDecimal.ZERO;
-        BigDecimal total = invoice.getTotal()      != null ? invoice.getTotal()      : BigDecimal.ZERO;
-        BigDecimal refundable = paid.subtract(total);
+        BigDecimal refundable = refundable(invoice);
         if (refundable.compareTo(BigDecimal.ZERO) <= 0)
             throw new com.zenlocare.clinics.exception.BadRequestException(
                     "Invoice is not overpaid; nothing to refund");
@@ -646,6 +621,9 @@ public class InvoiceService {
         if (!isCash && bankAccountId == null)
             throw new com.zenlocare.clinics.exception.BadRequestException(
                     "bankAccountId is required for non-cash refunds");
+        if (!isCash) {
+            bankLedgerService.requireAccount(bankAccountId, BankLedgerService.hospitalIdOf(invoice));
+        }
 
         InvoicePayment refundPayment = InvoicePayment.builder()
                 .invoice(invoice)
@@ -666,19 +644,25 @@ public class InvoiceService {
         invoiceRepository.save(invoice);
 
         if (!isCash) {
-            bankLedgerService.debitPayment(
-                    bankAccountId, amount,
-                    "Refund — " + invoice.getInvoiceNumber(),
-                    invoice.getInvoiceNumber(),
-                    invoice.getId());
+            bankLedgerService.debitPayment(bankAccountId, invoice, amount,
+                    "Refund — " + invoice.getInvoiceNumber());
         }
 
         return refundPayment;
     }
 
+    /**
+     * Refund on an appointment's bill (cancellation, no-show, doctor change). Money moves, so the request
+     * must carry an Idempotency-Key: it is stored on the refund row under a unique index, and the
+     * controller replays a retry from that row instead of refunding twice.
+     */
     @Transactional
     public void refundInvoicePayment(Invoice invoice, BigDecimal amount, String refundMode,
-                                     UUID refundBankAccountId, User actor) {
+                                     UUID refundBankAccountId, User actor, String clientRequestId) {
+        if (clientRequestId == null || clientRequestId.isBlank()) {
+            throw new com.zenlocare.clinics.exception.BadRequestException(
+                    "This change refunds money: send an Idempotency-Key header.");
+        }
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Refund amount must be positive.");
         }
@@ -692,17 +676,25 @@ public class InvoiceService {
         if (amount.compareTo(paid) > 0) {
             throw new IllegalArgumentException("Refund amount cannot exceed the paid amount.");
         }
+        boolean toBank = !refundMode.equalsIgnoreCase("Cash");
+        if (toBank && refundBankAccountId == null) {
+            throw new IllegalArgumentException("refundBankAccountId is required for non-cash refunds.");
+        }
+        if (toBank) {
+            bankLedgerService.requireAccount(refundBankAccountId, BankLedgerService.hospitalIdOf(invoice));
+        }
 
         // Create negative payment record
         InvoicePayment refundPayment = InvoicePayment.builder()
                 .invoice(invoice)
                 .amount(amount.negate())
                 .paymentMethod(refundMode)
-                .bankAccountId(refundMode.equalsIgnoreCase("Cash") ? null : refundBankAccountId)
+                .bankAccountId(toBank ? refundBankAccountId : null)
                 .collectedBy(userDisplayName(actor))
                 .collectedByUser(actor)
                 .notes("Refund for appointment cancellation / rescheduling")
                 .paidAt(LocalDateTime.now())
+                .clientRequestId(clientRequestId)
                 .build();
         invoicePaymentRepository.save(refundPayment);
 
@@ -713,17 +705,9 @@ public class InvoiceService {
         invoiceRepository.save(invoice);
 
         // Bank debit ledger entry (skip for Cash)
-        if (!refundMode.equalsIgnoreCase("Cash")) {
-            if (refundBankAccountId == null) {
-                throw new IllegalArgumentException("refundBankAccountId is required for non-cash refunds.");
-            }
-            bankLedgerService.debitPayment(
-                    refundBankAccountId,
-                    amount,
-                    "Refund — " + invoice.getInvoiceNumber(),
-                    invoice.getInvoiceNumber(),
-                    invoice.getId()
-            );
+        if (toBank) {
+            bankLedgerService.debitPayment(refundBankAccountId, invoice, amount,
+                    "Refund — " + invoice.getInvoiceNumber());
         }
     }
 
@@ -783,12 +767,7 @@ public class InvoiceService {
                     .totalPrice(ir.getTotalPrice())
                     .build()));
         }
-        invoice.setSubtotal(req.getSubtotal() != null ? req.getSubtotal() : BigDecimal.ZERO);
-        invoice.setTax(req.getTax() != null ? req.getTax() : BigDecimal.ZERO);
-        invoice.setDiscount(req.getDiscount() != null ? req.getDiscount() : BigDecimal.ZERO);
-        invoice.setAdvanceAdjusted(req.getAdvanceAdjusted() != null ? req.getAdvanceAdjusted() : BigDecimal.ZERO);
-        // total = balance due after advance and discount
-        invoice.setTotal(req.getTotal() != null ? req.getTotal() : BigDecimal.ZERO);
+        applyTotals(invoice, req);
         if (req.getNotes() != null) invoice.setNotes(req.getNotes());
         invoice.setUpdatedAt(LocalDateTime.now());
         invoice.setUpdatedBy(user);
@@ -796,10 +775,8 @@ public class InvoiceService {
 
         // Mark advances applied if any were deducted
         if (invoice.getAdmission() != null && invoice.getAdvanceAdjusted().compareTo(BigDecimal.ZERO) > 0) {
-            try {
-                patientAdvanceService.markAdvancesApplied(
-                        invoice.getAdmission().getId(), invoice.getId(), invoice.getAdvanceAdjusted());
-            } catch (Exception ignored) {}
+            patientAdvanceService.markAdvancesApplied(
+                    invoice.getAdmission().getId(), invoice.getId(), invoice.getAdvanceAdjusted());
         }
         // Mark linked appointments as BILLED. Radiology orders are owned by
         // labs now — labs flips their status itself, HMS leaves them alone.
@@ -810,13 +787,47 @@ public class InvoiceService {
         return toDTO(saved);
     }
 
+    /**
+     * Totals from the saved lines, not the client's figures: subtotal is the sum of line totals and
+     * total = subtotal − discount + tax (before advance, as collectAndSave reads it). Tax and discount
+     * stay the screen's, but a discount larger than the subtotal, or of the opposite sign, is refused.
+     * The advance applied is capped at the total. The browser never writes {@code total}.
+     */
+    void applyTotals(Invoice invoice, InvoiceRequest req) {
+        BigDecimal subtotal = invoice.getItems().stream()
+                .map(i -> i.getTotalPrice() != null ? i.getTotalPrice() : BigDecimal.ZERO)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal discount = req.getDiscount() != null ? req.getDiscount() : BigDecimal.ZERO;
+        BigDecimal tax = req.getTax() != null ? req.getTax() : BigDecimal.ZERO;
+        if (discount.abs().compareTo(subtotal.abs()) > 0
+                || (discount.signum() != 0 && discount.signum() != subtotal.signum())) {
+            throw new IllegalArgumentException("Discount " + discount + " does not fit the subtotal " + subtotal);
+        }
+        BigDecimal total = subtotal.subtract(discount).add(tax).setScale(2, java.math.RoundingMode.HALF_UP);
+        if (req.getTotal() != null && req.getTotal().subtract(total).abs().compareTo(BigDecimal.ONE) > 0) {
+            log.warn("Invoice {}: client total {} differs from the lines' total {}; saving the lines' total",
+                    invoice.getId(), req.getTotal(), total);
+        }
+        BigDecimal advance = req.getAdvanceAdjusted() != null ? req.getAdvanceAdjusted() : BigDecimal.ZERO;
+        advance = advance.max(BigDecimal.ZERO).min(total.max(BigDecimal.ZERO));
+
+        invoice.setSubtotal(subtotal.setScale(2, java.math.RoundingMode.HALF_UP));
+        invoice.setDiscount(discount.setScale(2, java.math.RoundingMode.HALF_UP));
+        invoice.setTax(tax.setScale(2, java.math.RoundingMode.HALF_UP));
+        invoice.setTotal(total);
+        invoice.setAdvanceAdjusted(advance.setScale(2, java.math.RoundingMode.HALF_UP));
+    }
+
     // ── Atomic: update bill items + record payment in one transaction ────────────
     @Transactional
     public InvoiceDTO collectAndSave(UUID invoiceId, InvoiceRequest itemsReq,
                                      BigDecimal amount, String paymentMethod,
-                                     UUID bankAccountId, String collectedBy, User user) {
+                                     UUID bankAccountId, String collectedBy, User user, String clientRequestId) {
         Invoice invoice = invoiceRepository.findById(invoiceId)
                 .orElseThrow(() -> new RuntimeException("Invoice not found"));
+        if (bankAccountId != null) {
+            bankLedgerService.requireAccount(bankAccountId, BankLedgerService.hospitalIdOf(invoice));
+        }
 
         // Reset SETTLED → UNSETTLED so new charges can be applied (discharge gate is the real lock)
         if (InvoiceStatus.PAID.equals(invoice.getStatus()) || InvoiceStatus.SETTLED.equals(invoice.getStatus())) {
@@ -843,12 +854,10 @@ public class InvoiceService {
                     .totalPrice(ir.getTotalPrice())
                     .build()));
         }
-        invoice.setSubtotal(itemsReq.getSubtotal() != null ? itemsReq.getSubtotal() : BigDecimal.ZERO);
-        invoice.setTax(itemsReq.getTax() != null ? itemsReq.getTax() : BigDecimal.ZERO);
-        invoice.setDiscount(itemsReq.getDiscount() != null ? itemsReq.getDiscount() : BigDecimal.ZERO);
-        invoice.setAdvanceAdjusted(itemsReq.getAdvanceAdjusted() != null ? itemsReq.getAdvanceAdjusted() : BigDecimal.ZERO);
-        invoice.setTotal(itemsReq.getTotal() != null ? itemsReq.getTotal() : BigDecimal.ZERO);
+        applyTotals(invoice, itemsReq);
         if (itemsReq.getNotes() != null) invoice.setNotes(itemsReq.getNotes());
+        // Same rule as collectPayment, against the totals just computed from the lines.
+        requirePayable(invoice, amount);
 
         // Record payment
         InvoicePayment payment = InvoicePayment.builder()
@@ -857,6 +866,7 @@ public class InvoiceService {
                 .paymentMethod(paymentMethod)
                 .bankAccountId(bankAccountId)
                 .collectedBy(collectedBy)
+                .clientRequestId(clientRequestId)
                 .build();
         payment.setCollectedByUser(user);
         invoicePaymentRepository.save(payment);
@@ -873,21 +883,12 @@ public class InvoiceService {
         invoice.setStatus(fullyPaid ? InvoiceStatus.SETTLED : InvoiceStatus.UNSETTLED);
 
         if (fullyPaid && invoice.getAdmission() != null && advance.compareTo(BigDecimal.ZERO) > 0) {
-            try {
-                patientAdvanceService.markAdvancesApplied(invoice.getAdmission().getId(), invoice.getId(), advance);
-            } catch (Exception e) {
-                log.error("markAdvancesApplied failed in collectAndSave for invoice {} admission {} (advance ₹{}): {}",
-                        invoice.getId(), invoice.getAdmission().getId(), advance, e.getMessage(), e);
-            }
+            patientAdvanceService.markAdvancesApplied(invoice.getAdmission().getId(), invoice.getId(), advance);
         }
 
         if (bankAccountId != null) {
-            try { bankLedgerService.creditPayment(bankAccountId, amount,
-                    "Payment — " + invoice.getInvoiceNumber(), invoice.getInvoiceNumber(), invoice.getId());
-            } catch (Exception e) {
-                log.error("Bank ledger credit failed in collectAndSave for invoice {} amount ₹{} on account {}: {}",
-                        invoice.getId(), amount, bankAccountId, e.getMessage(), e);
-            }
+            bankLedgerService.creditPaymentRequired(bankAccountId, invoice, amount,
+                    "Payment — " + invoice.getInvoiceNumber());
         }
 
         Invoice saved = invoiceRepository.save(invoice);
@@ -1059,6 +1060,7 @@ public class InvoiceService {
         b.tax(inv.getTax());
         b.discount(inv.getDiscount());
         b.total(inv.getTotal());
+        b.estimatedTotal(inv.getEstimatedTotal());
         b.paymentMethod(inv.getPaymentMethod());
         b.notes(inv.getNotes());
         
@@ -1187,27 +1189,12 @@ public class InvoiceService {
     }
 
     /**
-     * Auto-adds an ambulance charge as a line item to the patient's active IPD invoice
-     * when the booking is marked COMPLETED with reachedToSameHospital = true.
-     * Idempotent: no-op if the booking is already present in the invoice.
-     */
-    /**
-     * Auto-merges all eligible ambulance bookings for a patient into the IPD invoice
-     * for the given admission. Called from AdmissionService.admit right after the
-     * IPD invoice is created/promoted.
-     *
-     * "Eligible" means: same hospital, same patient, reached_to_same_hospital=TRUE,
-     * not yet merged (mergedToIpd != true), not CANCELLED. The booking's
-     * `mergedToIpd` flag is the idempotency lock — re-running this method on the
-     * same admission is a no-op once all bookings are merged.
-     *
-     * Each merge:
-     *   - Adds an AMBULANCE line item to the IPD invoice (via the existing
-     *     addAmbulanceItemToIpdInvoice helper which has its own idempotency check)
-     *   - Sets mergedToIpd=TRUE on the booking so it won't be picked again
-     *
-     * Failures on individual bookings are logged and swallowed — one bad booking
-     * must not prevent the admission from completing or block subsequent merges.
+     * Merges every eligible ambulance booking of the admission's patient (same hospital, reached this
+     * hospital, not merged, not cancelled) into the admission's IPD bill. Called from
+     * AdmissionService.admit right after the IPD invoice is created, in the admission's transaction: a
+     * failure fails the admission instead of leaving a charge silently off the bill (a caught exception
+     * inside a joined transaction would only have surfaced as a rollback at commit anyway).
+     * {@code mergedToIpd} on the booking is the idempotency marker.
      */
     @Transactional
     public void autoMergeSameHospitalAmbulancesIntoIpd(UUID admissionId) {
@@ -1218,69 +1205,60 @@ public class InvoiceService {
         Integer patientId = admission.getPatient().getId();
 
         List<AmbulanceBooking> eligible = ambulanceBookingRepository.findEligibleForIpdMerge(hospitalId, patientId);
-        if (eligible.isEmpty()) {
-            log.info("Ambulance→IPD merge: no eligible bookings for admission {} (patient {} at hospital {})",
-                    admissionId, patientId, hospitalId);
-            return;
-        }
-
         int merged = 0;
         for (AmbulanceBooking booking : eligible) {
-            try {
-                java.math.BigDecimal charge = booking.getCharge();
-                if (charge == null || charge.signum() <= 0) {
-                    log.info("Ambulance→IPD merge: booking {} has no charge — marking merged without billing", booking.getId());
-                    booking.setMergedToIpd(true);
-                    ambulanceBookingRepository.save(booking);
-                    continue;
-                }
-                String vehicleDesc = booking.getVehicle() != null ? booking.getVehicle().getVehicleNumber() : booking.getVehicleNumber();
-                String typeDesc    = booking.getAmbulanceType() != null ? booking.getAmbulanceType().getName() : "Ambulance";
-                String description = typeDesc + (vehicleDesc != null ? " (" + vehicleDesc + ")" : "");
-
-                boolean added = addAmbulanceItemToIpdInvoice(patientId, booking.getId(), charge, description);
-                if (added) {
-                    booking.setMergedToIpd(true);
-                    ambulanceBookingRepository.save(booking);
-                    merged++;
-                } else {
-                    // Should not happen since we just created the IPD invoice in createAdmissionInvoice,
-                    // but log it loudly if it ever does — silent skip caused the original bug.
-                    log.warn("Ambulance→IPD merge: addAmbulanceItemToIpdInvoice returned false for booking {} (admission {}) — patient has no active IPD invoice. Booking NOT marked merged.",
-                            booking.getId(), admissionId);
-                }
-            } catch (Exception e) {
-                log.error("Ambulance→IPD merge: failed to merge booking {} into admission {}'s IPD invoice — skipping. {}",
-                        booking.getId(), admissionId, e.getMessage(), e);
+            java.math.BigDecimal charge = booking.getCharge();
+            if (charge == null || charge.signum() <= 0) {
+                booking.setMergedToIpd(true);
+                ambulanceBookingRepository.save(booking);
+                continue;
+            }
+            if (addAmbulanceItemToIpdInvoice(admission, booking.getId(), charge, ambulanceDescription(booking))) {
+                booking.setMergedToIpd(true);
+                ambulanceBookingRepository.save(booking);
+                merged++;
+            } else {
+                log.warn("Ambulance→IPD merge: admission {} has no IPD invoice yet; booking {} not merged",
+                        admissionId, booking.getId());
             }
         }
         log.info("Ambulance→IPD merge: merged {} of {} eligible booking(s) into admission {}",
                 merged, eligible.size(), admissionId);
     }
 
+    public static String ambulanceDescription(AmbulanceBooking booking) {
+        String vehicleDesc = booking.getVehicle() != null ? booking.getVehicle().getVehicleNumber() : booking.getVehicleNumber();
+        String typeDesc    = booking.getAmbulanceType() != null ? booking.getAmbulanceType().getName() : "Ambulance";
+        return typeDesc + (vehicleDesc != null ? " (" + vehicleDesc + ")" : "");
+    }
+
     /**
-     * Adds an AMBULANCE line item to the patient's active IPD invoice, idempotently.
+     * Adds an AMBULANCE line to the bill of the patient's CURRENT admission, idempotently.
      *
-     * @return true  — the item was added (or was already present from a prior call);
-     *                callers can safely set booking.mergedToIpd = TRUE
-     *         false — patient has no active IPD invoice yet, so no merge happened;
-     *                callers must NOT mark the booking as merged or the admit-time
-     *                auto-merge will skip it later.
+     * @return true  — the line is on the bill (added now, or already there); callers may mark the booking merged
+     *         false — the patient is not admitted right now, or the admission has no IPD invoice yet, so
+     *                nothing was billed; the admit-time merge picks the booking up later. An old,
+     *                discharged stay's bill is never touched.
      */
     @Transactional
     public boolean addAmbulanceItemToIpdInvoice(Integer patientId, Long bookingId,
                                                  java.math.BigDecimal charge, String description) {
         if (patientId == null || charge == null) return false;
+        Admission admission = admissionRepository.findByPatientIdAndStatus(patientId, AdmissionStatus.ADMITTED)
+                .orElse(null);
+        if (admission == null) return false;
+        return addAmbulanceItemToIpdInvoice(admission, bookingId, charge, description);
+    }
 
-        // Find the most recent IPD (admission-linked) invoice for this patient
-        Invoice invoice = invoiceRepository.findByPatientIdOrderByCreatedAtDesc(patientId)
+    private boolean addAmbulanceItemToIpdInvoice(Admission admission, Long bookingId,
+                                                 java.math.BigDecimal charge, String description) {
+        if (admission.getStatus() != AdmissionStatus.ADMITTED) return false;
+        Invoice invoice = invoiceRepository.findAllByAdmission_IdOrderByCreatedAtDesc(admission.getId())
                 .stream()
-                .filter(i -> i.getAdmission() != null)
                 .filter(i -> !InvoiceStatus.CANCELLED.equals(i.getStatus()))
                 .findFirst()
                 .orElse(null);
-
-        if (invoice == null) return false; // Patient has no active IPD invoice — caller should NOT mark merged
+        if (invoice == null) return false;
 
         // Idempotency: already added → still considered merged successfully
         boolean alreadyPresent = invoice.getItems() != null && invoice.getItems().stream()
@@ -1300,7 +1278,7 @@ public class InvoiceService {
                 .build();
         invoice.getItems().add(item);
 
-        // Recalculate subtotal and balance due
+        // Recalculate subtotal and total
         java.math.BigDecimal subtotal = invoice.getItems().stream()
                 .map(it -> it.getTotalPrice() != null ? it.getTotalPrice() : java.math.BigDecimal.ZERO)
                 .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add);
@@ -1308,9 +1286,10 @@ public class InvoiceService {
 
         java.math.BigDecimal tax      = invoice.getTax()            != null ? invoice.getTax()            : java.math.BigDecimal.ZERO;
         java.math.BigDecimal discount = invoice.getDiscount()       != null ? invoice.getDiscount()       : java.math.BigDecimal.ZERO;
-        java.math.BigDecimal advance  = invoice.getAdvanceAdjusted()!= null ? invoice.getAdvanceAdjusted(): java.math.BigDecimal.ZERO;
-        java.math.BigDecimal paid     = invoice.getPaidAmount()     != null ? invoice.getPaidAmount()     : java.math.BigDecimal.ZERO;
-        invoice.setTotal(subtotal.add(tax).subtract(discount).subtract(advance).subtract(paid));
+        // The bill's total, as applyTotals writes it: before the advance and payments. Those are kept
+        // apart (advanceAdjusted, paidAmount); storing the balance here instead made the next refund
+        // check count the advance and payments a second time.
+        invoice.setTotal(subtotal.add(tax).subtract(discount));
 
         // Re-open the invoice if it was fully settled so staff can see the new item
         if (InvoiceStatus.PAID.equals(invoice.getStatus()) || InvoiceStatus.SETTLED.equals(invoice.getStatus())) {

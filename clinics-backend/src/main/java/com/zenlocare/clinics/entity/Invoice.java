@@ -81,6 +81,18 @@ public class Invoice {
     @Builder.Default
     private BigDecimal paidAmount = BigDecimal.ZERO;
 
+    /**
+     * The running estimate of an open IPD bill, pushed by the billing screen and the estimate sync job
+     * so the IPD list can show "~₹…" before the bill is saved. Only ever an estimate: {@code total} is
+     * written by the server from the bill's lines alone (HMS V15).
+     */
+    @Column(name = "estimated_total", precision = 10, scale = 2)
+    private BigDecimal estimatedTotal;
+
+    /** The client's Idempotency-Key for the request that created this bill; unique per hospital (HMS V15). */
+    @Column(name = "client_request_id", length = 128, updatable = false)
+    private String clientRequestId;
+
     @Column(columnDefinition = "TEXT")
     private String notes;
 

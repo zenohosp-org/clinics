@@ -98,6 +98,12 @@ public class Appointment {
     @Builder.Default
     private LocalDateTime updatedAt = LocalDateTime.now();
 
+    /** Concurrent status changes on the same appointment: the second save fails with 409 (HMS V15). */
+    @Version
+    @Column(name = "version", nullable = false)
+    @Builder.Default
+    private Long version = 0L;
+
     @PreUpdate
     protected void onUpdate() {
         this.updatedAt = LocalDateTime.now();

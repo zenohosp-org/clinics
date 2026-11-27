@@ -140,6 +140,15 @@ public class BloodUnit {
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
 
+    /**
+     * Two status changes on the same bag at once: the second save fails with 409 (V15). Issuing is a
+     * conditional UPDATE on top (BloodUnitRepository.claimForIssue), so a bag is issued exactly once.
+     */
+    @Version
+    @Column(name = "version", nullable = false)
+    @Builder.Default
+    private Long version = 0L;
+
     @PrePersist
     protected void onCreate() {
         LocalDateTime now = LocalDateTime.now();

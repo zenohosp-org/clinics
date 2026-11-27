@@ -41,6 +41,7 @@ public class FinanceReportController {
     private final HospitalAccessGuard hospitalAccessGuard;
     private final InvoiceService invoiceService;
     private final InvoiceRepository invoiceRepository;
+    private final com.zenlocare.clinics.repository.InvoicePaymentRepository invoicePaymentRepository;
 
     /**
      * Per-doctor collected-fees summary for three windows:
@@ -143,6 +144,7 @@ public class FinanceReportController {
     @PreAuthorize("hasAnyRole('finance_admin', 'hospital_admin', 'super_admin')")
     public ResponseEntity<RefundDtos.IssueRefundResponse> issueRefund(
             @PathVariable UUID invoiceId,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             @RequestBody RefundDtos.IssueRefundRequest req,
             @AuthenticationPrincipal User principal) {
 
@@ -151,14 +153,19 @@ public class FinanceReportController {
         UUID invoiceHospitalId = invoice.getHospital() != null ? invoice.getHospital().getId() : null;
         hospitalAccessGuard.requireAccess(invoiceHospitalId);
 
-        InvoicePayment refund = invoiceService.issueRefund(
-                invoiceId,
-                req.getClientRequestId(),
-                req.getAmount(),
-                req.getPaymentMethod(),
-                req.getBankAccountId(),
-                req.getNotes(),
-                principal);
+        // The header wins; Finance's body field (a UUID) is accepted as the same thing.
+        String key = com.zenlocare.clinics.shared.IdempotentWrites.requireKey(
+                idempotencyKey != null ? idempotencyKey : req.getClientRequestId());
+        InvoicePayment refund = com.zenlocare.clinics.shared.IdempotentWrites.create(
+                () -> invoicePaymentRepository.findByInvoice_IdAndClientRequestId(invoiceId, key),
+                () -> invoiceService.issueRefund(
+                        invoiceId,
+                        key,
+                        req.getAmount(),
+                        req.getPaymentMethod(),
+                        req.getBankAccountId(),
+                        req.getNotes(),
+                        principal));
 
         // Re-fetch so newPaidAmount / newRefundable reflect the post-refund state.
         // The earlier `invoice` reference is a pre-call snapshot — using it here

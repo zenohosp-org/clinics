@@ -24,9 +24,25 @@ public class InvoiceController {
 
     private final InvoiceService invoiceService;
 
+    private final com.zenlocare.clinics.repository.InvoiceRepository invoiceRepository;
+
+    /**
+     * Creates a bill. Requires {@code Idempotency-Key}; a retry with the same key returns the bill it
+     * created. The internal invoice number is assigned by the server (a number in the body is ignored).
+     * Transitional: a peer app that sends its own deterministic {@code invoiceNumber} but no header yet
+     * (OTM's walk-in push today) is keyed by that number, so its retries still deduplicate; remove once OTM
+     * sends the header.
+     */
     @PostMapping
-    public ResponseEntity<Invoice> createInvoice(@RequestBody com.zenlocare.clinics.dto.InvoiceRequest request) {
-        return ResponseEntity.ok(invoiceService.createInvoice(request));
+    public ResponseEntity<Invoice> createInvoice(
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @RequestBody com.zenlocare.clinics.dto.InvoiceRequest request) {
+        String key = idempotencyKey == null && request.getInvoiceNumber() != null && !request.getInvoiceNumber().isBlank()
+                ? com.zenlocare.clinics.shared.IdempotentWrites.requireKey("peer-invoice:" + request.getInvoiceNumber().trim())
+                : com.zenlocare.clinics.shared.IdempotentWrites.requireKey(idempotencyKey);
+        return ResponseEntity.ok(com.zenlocare.clinics.shared.IdempotentWrites.create(
+                () -> invoiceRepository.findByHospital_IdAndClientRequestId(request.getHospitalId(), key),
+                () -> invoiceService.createInvoice(request, key)));
     }
 
     @GetMapping("/hospital/{hospitalId}")

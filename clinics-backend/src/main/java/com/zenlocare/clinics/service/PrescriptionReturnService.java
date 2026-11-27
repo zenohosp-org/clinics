@@ -70,6 +70,23 @@ public class PrescriptionReturnService {
     private final UserRepository userRepo;
     private final HospitalRepository hospitalRepo;
     private final RecordService recordService;
+    private final com.zenlocare.clinics.security.HospitalAccessGuard hospitalAccessGuard;
+
+    /**
+     * Locks the return request and checks it belongs to a hospital the caller may act in. Another
+     * hospital's request answers 404, exactly like a missing one, so ids cannot be probed across tenants.
+     */
+    private PrescriptionReturnRequest loadForCallback(UUID returnRequestId) {
+        var request = returnRequestRepo.findByIdForUpdate(returnRequestId)
+                .orElseThrow(() -> new ResourceNotFoundException("Return request not found"));
+        UUID hospitalId = request.getHospital() != null ? request.getHospital().getId() : null;
+        try {
+            hospitalAccessGuard.requireAccess(hospitalId);
+        } catch (org.springframework.security.access.AccessDeniedException e) {
+            throw new ResourceNotFoundException("Return request not found");
+        }
+        return request;
+    }
 
     // ─── Nurse initiate ────────────────────────────────────────────────────────
 
@@ -326,8 +343,7 @@ public class PrescriptionReturnService {
         if (req == null || req.getReturnRequestId() == null)
             throw new BadRequestException("returnRequestId is required");
 
-        var request = returnRequestRepo.findById(req.getReturnRequestId())
-                .orElseThrow(() -> new ResourceNotFoundException("Return request not found"));
+        var request = loadForCallback(req.getReturnRequestId());
 
         if ("VERIFIED".equals(request.getStatus())) {
             // Idempotent confirm — return the existing state, do not double-bump anything.
@@ -370,8 +386,7 @@ public class PrescriptionReturnService {
         if (req.getReason() == null || req.getReason().isBlank())
             throw new BadRequestException("reason is required");
 
-        var request = returnRequestRepo.findById(req.getReturnRequestId())
-                .orElseThrow(() -> new ResourceNotFoundException("Return request not found"));
+        var request = loadForCallback(req.getReturnRequestId());
 
         if ("REJECTED".equals(request.getStatus())) return toCallbackResult(request);
         if (!"REQUESTED".equals(request.getStatus()))

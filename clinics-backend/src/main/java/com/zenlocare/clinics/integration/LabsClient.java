@@ -55,13 +55,16 @@ public class LabsClient {
      * @return labs' deserialized response — only id is consumed today
      */
     public LabsCheckupBookingResponse createHealthCheckupBooking(LabsCheckupBookingRequest request,
-                                                                 String jwt) {
+                                                                 String jwt, String idempotencyKey) {
         String url = labsApiUrl + "/api/health-checkups/bookings";
         try {
+            HttpHeaders headers = authHeaders(jwt);
+            // Deterministic per appointment (the outbox retries with the same key), so Labs can dedupe.
+            if (idempotencyKey != null) headers.set("Idempotency-Key", idempotencyKey);
             ResponseEntity<LabsCheckupBookingResponse> response = restTemplate.exchange(
                     url,
                     HttpMethod.POST,
-                    new HttpEntity<>(request, authHeaders(jwt)),
+                    new HttpEntity<>(request, headers),
                     LabsCheckupBookingResponse.class);
             return response.getBody();
         } catch (HttpStatusCodeException e) {

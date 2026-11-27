@@ -42,6 +42,8 @@ public class InvoiceDTO {
     private BigDecimal tax;
     private BigDecimal discount;
     private BigDecimal total;
+    // Running estimate of an open IPD bill (invoices.estimated_total); null once nothing estimates it.
+    private BigDecimal estimatedTotal;
     private String paymentMethod;
     private String notes;
     private String status;

@@ -19,7 +19,6 @@ import java.util.Map;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 
 @Transactional(readOnly = true)
 @Service
@@ -29,6 +28,7 @@ public class PatientService {
     private final PatientRepository patientRepository;
     private final HospitalRepository hospitalRepository;
     private final PatientAdvanceService patientAdvanceService;
+    private final HmsNumbers numbers;
     private final com.zenlocare.clinics.repository.PatientRecordRepository patientRecordRepository;
 
     public List<Patient> getPatientsByHospital(UUID hospitalId) {
@@ -55,7 +55,7 @@ public class PatientService {
         Hospital hospital = hospitalRepository.findById(req.getHospitalId())
                 .orElseThrow(() -> new ResourceNotFoundException("Hospital not found"));
 
-        String uhid = generateUhid(hospital);
+        String uhid = numbers.uhid(hospital);
 
         Patient patient = Patient.builder()
                 .hospital(hospital)
@@ -93,17 +93,6 @@ public class PatientService {
         }
 
         return saved;
-    }
-
-    private String generateUhid(Hospital hospital) {
-        String hospPrefix = HospitalIdPrefix.of(hospital);
-        String uhid;
-        do {
-            long value = 10_000_000_000_000L +
-                    ThreadLocalRandom.current().nextLong(90_000_000_000_000L);
-            uhid = hospPrefix + value;
-        } while (patientRepository.findByHospitalIdAndUhid(hospital.getId(), uhid).isPresent());
-        return uhid;
     }
 
     @Transactional

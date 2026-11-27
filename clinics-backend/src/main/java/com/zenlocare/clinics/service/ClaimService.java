@@ -368,11 +368,11 @@ public class ClaimService {
                     }
                     Payer payer = payerRepository.findByIdAndHospitalId(claim.getPayerId(), hospitalId).orElse(null);
                     String collectedBy = payer != null ? payer.getName() + " (claim settlement)" : "Claim settlement";
-                    // atomicLedger=true: the bank CREDIT joins THIS transaction, so a
-                    // ledger failure rolls the settlement back instead of leaving a
-                    // settled claim with no matching bank credit (Sprint 2b §1).
+                    // The bank CREDIT joins THIS transaction, so a ledger failure rolls the settlement
+                    // back. The payment's idempotency key is the claim id: a settlement retried after a
+                    // timeout finds its payment row instead of collecting twice.
                     invoiceService.collectPayment(claim.getInvoiceId(), settled, "Insurance",
-                            req.getBankAccountId(), collectedBy, principal, true);
+                            req.getBankAccountId(), collectedBy, principal, "hms-claim-settlement:" + claim.getId());
                 }
 
                 claim.setSettledAmount(settled);

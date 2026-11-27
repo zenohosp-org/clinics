@@ -9,6 +9,7 @@ import com.zenlocare.clinics.service.InvoiceService;
 import com.zenlocare.clinics.service.PatientAdvanceService;
 import com.zenlocare.clinics.service.PatientAdvanceService.PatientAdvanceDTO;
 import com.zenlocare.clinics.service.SmartBillingService;
+import com.zenlocare.clinics.shared.IdempotentWrites;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -37,12 +38,18 @@ public class BillingController {
     private final InvoiceService invoiceService;
     private final com.zenlocare.clinics.service.BillingUnits billingUnits;
     private final PatientAdvanceService patientAdvanceService;
+    private final com.zenlocare.clinics.repository.InvoicePaymentRepository invoicePaymentRepository;
+    private final com.zenlocare.clinics.repository.PatientAdvanceRepository patientAdvanceRepository;
+
+    /** Every money write below requires the client's {@code Idempotency-Key} (400 without it). */
+    public static final String IDEMPOTENCY_KEY = "Idempotency-Key";
 
     @GetMapping("/smart-suggestions")
     public ResponseEntity<SmartBillingSuggestion> getSuggestions(
             @RequestParam Integer patientId,
             @RequestParam(required = false) UUID admissionId) {
         ownership.require(Patient.class, patientId);
+        ownership.require(Admission.class, admissionId);
         return ResponseEntity.ok(smartBillingService.getSuggestions(patientId, admissionId));
     }
 
@@ -52,12 +59,18 @@ public class BillingController {
         return ResponseEntity.ok(invoiceService.getPatientInvoices(patientId));
     }
 
+    /**
+     * Idempotent by nature: a bill already PAID/SETTLED is returned as is, so the key is required only for
+     * uniformity with the other money endpoints and so a retried click behaves like the first.
+     */
     @PatchMapping("/invoices/{id}/pay")
     public ResponseEntity<Invoice> markAsPaid(
             @PathVariable UUID id,
+            @RequestHeader(value = IDEMPOTENCY_KEY, required = false) String idempotencyKey,
             @RequestBody(required = false) Map<String, String> body,
             @AuthenticationPrincipal User user) {
         ownership.require(Invoice.class, id);
+        IdempotentWrites.requireKey(idempotencyKey);
         UUID bankAccountId = (body != null && body.get("bankAccountId") != null)
                 ? UUID.fromString(body.get("bankAccountId")) : null;
         return ResponseEntity.ok(invoiceService.markAsPaid(id, bankAccountId, user));
@@ -111,16 +124,18 @@ public class BillingController {
         }
     }
 
+    /** Writes the bill's running estimate (invoices.estimated_total) only — never its total. */
     @PatchMapping("/invoices/{id}/estimate")
     public ResponseEntity<Void> updateEstimate(@PathVariable UUID id, @RequestBody Map<String, Object> body) {
         ownership.require(Invoice.class, id);
+        BigDecimal estimate;
         try {
-            BigDecimal total = new BigDecimal(body.getOrDefault("total", "0").toString());
-            invoiceService.updateEstimatedTotal(id, total);
-            return ResponseEntity.ok().build();
-        } catch (Exception e) {
-            return ResponseEntity.ok().build(); // silent — never block UI
+            estimate = new BigDecimal(body.getOrDefault("total", "0").toString());
+        } catch (NumberFormatException e) {
+            return ResponseEntity.badRequest().build();
         }
+        invoiceService.updateEstimatedTotal(id, estimate);
+        return ResponseEntity.ok().build();
     }
 
     // ── Advance endpoints ──────────────────────────────────────────────────────
@@ -138,16 +153,15 @@ public class BillingController {
     @PostMapping("/admissions/{admissionId}/advances")
     public ResponseEntity<PatientAdvanceDTO> createAdmissionAdvance(
             @PathVariable UUID admissionId,
+            @RequestHeader(value = IDEMPOTENCY_KEY, required = false) String idempotencyKey,
             @RequestBody AdvanceRequest req) {
         ownership.require(Admission.class, admissionId);
-        try {
-            return ResponseEntity.ok(patientAdvanceService.toDTO(
-                    patientAdvanceService.createAdmissionAdvance(
-                            admissionId, req.getAmount(), req.getPaymentMethod(),
-                            req.getBankAccountId(), req.getNotes(), req.getCollectedBy())));
-        } catch (RuntimeException e) {
-            return ResponseEntity.badRequest().build();
-        }
+        String key = IdempotentWrites.requireKey(idempotencyKey);
+        return ResponseEntity.ok(patientAdvanceService.toDTO(IdempotentWrites.create(
+                () -> patientAdvanceRepository.findByAdmission_IdAndClientRequestId(admissionId, key),
+                () -> patientAdvanceService.createAdmissionAdvance(
+                        admissionId, req.getAmount(), req.getPaymentMethod(),
+                        req.getBankAccountId(), req.getNotes(), req.getCollectedBy(), key))));
     }
 
     @Data
@@ -162,16 +176,26 @@ public class BillingController {
     @PostMapping("/invoices/{id}/payments")
     public ResponseEntity<InvoiceDTO> collectPayment(
             @PathVariable UUID id,
+            @RequestHeader(value = IDEMPOTENCY_KEY, required = false) String idempotencyKey,
             @RequestBody PaymentRequest req,
             @AuthenticationPrincipal User user) {
         ownership.require(Invoice.class, id);
+        String key = IdempotentWrites.requireKey(idempotencyKey);
         try {
-            return ResponseEntity.ok(invoiceService.collectPayment(
-                    id, req.getAmount(), req.getPaymentMethod(),
-                    req.getBankAccountId(), req.getCollectedBy(), user));
+            return ResponseEntity.ok(IdempotentWrites.create(
+                    () -> invoicePaymentRepository.findByInvoice_IdAndClientRequestId(id, key)
+                            .map(p -> invoiceService.getInvoiceDetail(id)),
+                    () -> invoiceService.collectPayment(
+                            id, req.getAmount(), req.getPaymentMethod(),
+                            req.getBankAccountId(), req.getCollectedBy(), user, key)));
         } catch (RuntimeException e) {
+            if (com.zenlocare.clinics.service.GstBillingGuard.gstNotConfigured(e) != null) throw e;
+            if (e instanceof com.zenlocare.clinics.exception.ConflictException) throw e;
             log.error("collectPayment failed for invoiceId={}", id, e);
-            return ResponseEntity.badRequest().build();
+            String message = com.zenlocare.clinics.exception.GlobalExceptionHandler.isUserFacing(e)
+                    ? e.getMessage()
+                    : "Could not collect the payment. Please try again.";
+            return ResponseEntity.badRequest().body(InvoiceDTO.builder().notes(message).build());
         }
     }
 
@@ -186,19 +210,28 @@ public class BillingController {
     @PostMapping("/invoices/{id}/collect")
     public ResponseEntity<InvoiceDTO> collectAndSave(
             @PathVariable UUID id,
+            @RequestHeader(value = IDEMPOTENCY_KEY, required = false) String idempotencyKey,
             @RequestBody CollectAndSaveRequest req,
             @AuthenticationPrincipal User user) {
         ownership.require(Invoice.class, id);
+        String key = IdempotentWrites.requireKey(idempotencyKey);
         try {
-            return ResponseEntity.ok(invoiceService.collectAndSave(
-                    id, req,
-                    req.getAmount(), req.getPaymentMethod(),
-                    req.getBankAccountId(), req.getCollectedBy(), user));
+            return ResponseEntity.ok(IdempotentWrites.create(
+                    () -> invoicePaymentRepository.findByInvoice_IdAndClientRequestId(id, key)
+                            .map(p -> invoiceService.getInvoiceDetail(id)),
+                    () -> invoiceService.collectAndSave(
+                            id, req,
+                            req.getAmount(), req.getPaymentMethod(),
+                            req.getBankAccountId(), req.getCollectedBy(), user, key)));
         } catch (RuntimeException e) {
             if (com.zenlocare.clinics.service.GstBillingGuard.gstNotConfigured(e) != null) throw e;
+            if (e instanceof com.zenlocare.clinics.exception.ConflictException) throw e;
             log.error("collectAndSave failed for invoiceId={}", id, e);
+            String message = com.zenlocare.clinics.exception.GlobalExceptionHandler.isUserFacing(e)
+                    ? e.getMessage()
+                    : "Could not collect the payment. Please try again.";
             return ResponseEntity.badRequest().body(
-                    InvoiceDTO.builder().notes(e.getMessage()).build());
+                    InvoiceDTO.builder().notes(message).build());
         }
     }
 

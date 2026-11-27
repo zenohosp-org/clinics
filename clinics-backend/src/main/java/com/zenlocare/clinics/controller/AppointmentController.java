@@ -6,6 +6,7 @@ import com.zenlocare.clinics.dto.AppointmentRequest;
 import com.zenlocare.clinics.entity.Appointment;
 import com.zenlocare.clinics.entity.User;
 import com.zenlocare.clinics.service.AppointmentService;
+import com.zenlocare.clinics.shared.IdempotentWrites;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -30,6 +31,7 @@ public class AppointmentController {
     private final RecordOwnership ownership;
 
     private final AppointmentService appointmentService;
+    private final com.zenlocare.clinics.repository.InvoicePaymentRepository invoicePaymentRepository;
 
     @GetMapping("/paginated")
     public ResponseEntity<Page<AppointmentDto>> getPaginatedAppointments(
@@ -107,25 +109,44 @@ public class AppointmentController {
         return ResponseEntity.ok(appointmentService.createAppointment(request, currentUser.getId()));
     }
 
+    /**
+     * Edits and status changes may refund a paid bill (cancellation, no-show, doctor change). Those
+     * requests must carry {@code Idempotency-Key} (the service refuses a refund without one); a retry with
+     * the same key finds the refund row it already wrote and returns the appointment instead of refunding
+     * again. Changes that move no money work with or without the header.
+     */
     @PutMapping("/{id}")
     public ResponseEntity<AppointmentDto> updateAppointment(
             @PathVariable UUID id,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             @RequestBody AppointmentRequest request,
             @AuthenticationPrincipal User currentUser) {
         ownership.require(Appointment.class, id);
-        return ResponseEntity.ok(appointmentService.updateAppointment(id, request, currentUser));
+        String key = idempotencyKey == null ? null : IdempotentWrites.requireKey(idempotencyKey);
+        return ResponseEntity.ok(replayingRefund(id, key,
+                () -> appointmentService.updateAppointment(id, request, currentUser, key)));
     }
 
     @PutMapping("/{id}/status")
     public ResponseEntity<AppointmentDto> updateAppointmentStatus(
             @PathVariable UUID id,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             @RequestBody AppointmentRequest request,
             @AuthenticationPrincipal User currentUser) {
         ownership.require(Appointment.class, id);
-        return ResponseEntity
-                .ok(appointmentService.updateAppointmentStatus(
+        String key = idempotencyKey == null ? null : IdempotentWrites.requireKey(idempotencyKey);
+        return ResponseEntity.ok(replayingRefund(id, key,
+                () -> appointmentService.updateAppointmentStatus(
                         id, request.getStatus(), request.getCancelledReason(),
-                        request.getRefundMode(), request.getRefundBankAccountId(), currentUser));
+                        request.getRefundMode(), request.getRefundBankAccountId(), currentUser, key)));
+    }
+
+    private AppointmentDto replayingRefund(UUID id, String key, java.util.function.Supplier<AppointmentDto> write) {
+        if (key == null) return write.get();
+        return IdempotentWrites.create(
+                () -> invoicePaymentRepository.findByInvoice_Appointment_IdAndClientRequestId(id, key)
+                        .map(p -> appointmentService.getAppointmentById(id)),
+                write);
     }
 
     /**

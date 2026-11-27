@@ -37,6 +37,18 @@ public class GlobalExceptionHandler {
         return buildResponse(HttpStatus.CONFLICT, ex.getMessage());
     }
 
+    /** A request our own code refused as malformed (a missing Idempotency-Key, a mandatory field): 400. */
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, Object>> handleIllegalArgument(IllegalArgumentException ex) {
+        if (!isUserFacing(ex)) return handleGeneric(ex);
+        return buildResponse(HttpStatus.BAD_REQUEST, ex.getMessage());
+    }
+
+    /** Same rule as {@code isOwnBusinessError}, for callers outside this class (controllers deciding what to echo). */
+    public static boolean isUserFacing(Throwable ex) {
+        return ex instanceof Exception e && isOwnBusinessError(e);
+    }
+
     @ExceptionHandler(org.springframework.security.access.AccessDeniedException.class)
     public ResponseEntity<Map<String, Object>> handleAccessDenied(org.springframework.security.access.AccessDeniedException ex) {
         return buildResponse(HttpStatus.FORBIDDEN, ex.getMessage());

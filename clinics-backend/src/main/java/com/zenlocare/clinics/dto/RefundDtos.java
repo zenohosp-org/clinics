@@ -23,7 +23,8 @@ public final class RefundDtos {
     @Data
     public static class IssueRefundRequest {
         /** Idempotency token; client-generated UUID. Required. */
-        private UUID clientRequestId;
+        // The caller's idempotency key (Finance sends a UUID); the Idempotency-Key header takes precedence.
+        private String clientRequestId;
         /** Positive amount to refund. Must be ≤ (paid_amount − total). */
         private BigDecimal amount;
         /** "Cash" / "UPI" / "Card" / "Bank Transfer" etc. Required. */

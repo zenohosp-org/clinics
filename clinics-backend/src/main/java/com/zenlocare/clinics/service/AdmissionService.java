@@ -4,6 +4,7 @@ import com.zenlocare.clinics.dto.AdmissionDTO;
 import com.zenlocare.clinics.dto.AdmissionRequest;
 import com.zenlocare.clinics.dto.DischargeRequest;
 import com.zenlocare.clinics.entity.*;
+import com.zenlocare.clinics.exception.ConflictException;
 import com.zenlocare.clinics.repository.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -41,6 +42,8 @@ public class AdmissionService {
     private final InvoiceRepository invoiceRepository;
     private final PatientAdvanceService patientAdvanceService;
     private final RoomTypeConfigRepository roomTypeConfigRepository;
+    private final PrescriptionReturnRequestRepository prescriptionReturnRequestRepository;
+    private final HmsNumbers numbers;
 
     // Tenant boundary guard — every entity touched by an admission flow must
     // belong to the same hospital as the admission/request. Without this,
@@ -164,8 +167,8 @@ public class AdmissionService {
             }
         }
 
-        String admNumber = generateAdmissionNumber(hospital);
-        String ipdId = generateIpdId(hospital);
+        String admNumber = numbers.admissionNumber(hospital);
+        String ipdId = numbers.ipdId(hospital);
 
         Admission admission = Admission.builder()
                 .hospital(hospital)
@@ -187,7 +190,15 @@ public class AdmissionService {
                 .status(AdmissionStatus.ADMITTED)
                 .build();
 
-        Admission saved = admissionRepository.save(admission);
+        // Flush now so the database decides the race: V15's partial unique indexes allow one ADMITTED
+        // admission per bed, per patient and per room held without a bed. The Java checks above only
+        // give the friendly message; two admits at once both pass them, and the second one lands here.
+        Admission saved;
+        try {
+            saved = admissionRepository.saveAndFlush(admission);
+        } catch (org.springframework.dao.DataIntegrityViolationException e) {
+            throw admissionConflict(e);
+        }
 
         if (room != null) {
 
@@ -204,32 +215,68 @@ public class AdmissionService {
                     .build());
         }
 
-        // Auto-link any floating registration advances (collected at registration desk before
-        // this admission was created) to this admission so they appear in the final bill.
-        try { patientAdvanceService.linkRegistrationAdvancesToAdmission(req.getPatientId(), saved.getId()); }
-        catch (Exception e) {
-            log.warn("Failed to link registration advances to admission {}: {}", saved.getId(), e.getMessage());
-        }
-
-        // Auto-create UNPAID placeholder invoice for IPD billing tracking.
-        // Pass sourceAppt ID directly — avoids lazy-loading inside the invoice service.
+        // The admission, its linked registration advances, its IPD invoice and the ambulance charges merged
+        // into it are ONE transaction. Each step used to be wrapped in a log-only catch; inside a joined
+        // transaction that never saved the admission (a persistence failure marks the transaction
+        // rollback-only and the commit fails anyway) — it only hid which step broke. Now a failure fails
+        // the admit with its real message, and an admission never exists without its bill.
+        patientAdvanceService.linkRegistrationAdvancesToAdmission(req.getPatientId(), saved.getId());
         UUID sourceApptId = sourceAppt != null ? sourceAppt.getId() : null;
-        try { invoiceService.createAdmissionInvoice(req.getHospitalId(), req.getPatientId(), saved.getId(), saved.getAdmissionNumber(), sourceApptId); }
-        catch (Exception e) {
-            log.error("Failed to create/merge IPD invoice for admission {} (sourceAppt={}): {}",
-                    saved.getId(), sourceApptId, e.getMessage(), e);
-        }
-
-        // Auto-merge any eligible same-hospital ambulance bookings into the IPD invoice.
-        // Runs AFTER createAdmissionInvoice so the IPD invoice exists before we add line items.
-        // Failures here must NOT block the admission — they're logged for follow-up.
-        try { invoiceService.autoMergeSameHospitalAmbulancesIntoIpd(saved.getId()); }
-        catch (Exception e) {
-            log.error("Failed to merge same-hospital ambulance bookings for admission {}: {}",
-                    saved.getId(), e.getMessage(), e);
-        }
+        invoiceService.createAdmissionInvoice(req.getHospitalId(), req.getPatientId(), saved.getId(),
+                saved.getAdmissionNumber(), sourceApptId);
+        invoiceService.autoMergeSameHospitalAmbulancesIntoIpd(saved.getId());
 
         return toDTO(saved);
+    }
+
+    /** Maps a V15 admission-invariant violation to the message the desk needs. */
+    static ConflictException admissionConflict(org.springframework.dao.DataIntegrityViolationException e) {
+        String m = String.valueOf(e.getMostSpecificCause() != null ? e.getMostSpecificCause().getMessage() : e.getMessage());
+        if (m.contains("ux_admissions_one_active_per_patient")) {
+            return new ConflictException("Patient is already admitted");
+        }
+        if (m.contains("ux_admissions_one_active_per_bed")) {
+            return new ConflictException("Selected bed was just taken by another admission");
+        }
+        if (m.contains("ux_admissions_one_active_room_hold")) {
+            return new ConflictException("Room was just taken by another admission");
+        }
+        throw e;
+    }
+
+    /**
+     * Pharmacy charges and return credits reach the IPD bill only through IPD
+     * Finalize, which is offered for active admissions alone. So discharge
+     * waits while a ward return is still awaiting Pharmacy (its credit note
+     * doesn't exist yet) or a ward pharmacy bill or credit note isn't on the
+     * bill; either would otherwise be lost once the patient leaves.
+     */
+    void requireNoPharmacyChargesOutsideBill(Admission admission) {
+        long pendingReturns = prescriptionReturnRequestRepository
+                .countByAdmissionIdAndStatus(admission.getId(), "REQUESTED");
+        UUID hospitalId = admission.getHospital() != null ? admission.getHospital().getId() : null;
+        long billsNotOnInvoice = invoiceRepository
+                .countWardPharmacyBillsNotOnInvoice(admission.getId(), hospitalId);
+        if (pendingReturns == 0 && billsNotOnInvoice == 0) return;
+
+        StringBuilder msg = new StringBuilder("Cannot discharge yet: ");
+        if (pendingReturns > 0) {
+            msg.append(pendingReturns).append(pendingReturns == 1
+                    ? " medicine return is still awaiting Pharmacy"
+                    : " medicine returns are still awaiting Pharmacy");
+        }
+        if (billsNotOnInvoice > 0) {
+            if (pendingReturns > 0) msg.append(", and ");
+            msg.append(billsNotOnInvoice).append(billsNotOnInvoice == 1
+                    ? " pharmacy bill or credit note is not on the IPD bill yet"
+                    : " pharmacy bills or credit notes are not on the IPD bill yet");
+        }
+        msg.append(". ");
+        if (pendingReturns > 0) msg.append("Verify or reject the pending returns in Pharmacy, then ");
+        msg.append(pendingReturns > 0 ? "re-finalise" : "Re-finalise")
+           .append(" the IPD bill in Billing so every pharmacy charge"
+                   + " and credit is on it, settle any balance, and discharge again.");
+        throw new ConflictException(msg.toString());
     }
 
     @Transactional
@@ -289,7 +336,9 @@ public class AdmissionService {
             throw new RuntimeException("Admission is not active");
         }
 
-        // Gate: invoice must be fully settled before discharge is permitted
+        // Gate: invoice must be fully settled before discharge is permitted, and every ward pharmacy
+        // charge or credit must already be on it (as in HMS).
+        requireNoPharmacyChargesOutsideBill(admission);
         invoiceRepository.findAllByAdmission_IdOrderByCreatedAtDesc(admissionId)
                 .stream().findFirst().ifPresent(inv -> {
             if (InvoiceStatus.UNPAID.equals(inv.getStatus())
@@ -588,34 +637,6 @@ public class AdmissionService {
     public AdmissionDTO get(UUID id) {
         return toDTO(admissionRepository.findById(id)
                 .orElseThrow(() -> new RuntimeException("Admission not found")));
-    }
-
-    private String generateAdmissionNumber(Hospital hospital) {
-        String year = String.valueOf(LocalDateTime.now().getYear());
-        long total = admissionRepository.findByHospitalIdOrderByAdmissionDateDesc(hospital.getId()).size();
-        return HospitalIdPrefix.of(hospital) + "ADM-" + year + "-" + String.format("%04d", total + 1);
-    }
-
-    private String generateIpdId(Hospital hospital) {
-        String year = String.valueOf(LocalDateTime.now().getYear());
-        String hospPrefix = HospitalIdPrefix.of(hospital);
-        String coreFormat = "IPD-" + year + "-";
-        List<String> existing = admissionRepository.findIpdIdsForYear(hospital.getId(), year);
-        int maxSeq = existing.stream()
-                .mapToInt(this::extractTrailingSequence)
-                .max().orElse(0);
-        return hospPrefix + coreFormat + String.format("%04d", maxSeq + 1);
-    }
-
-    private int extractTrailingSequence(String id) {
-        if (id == null) return 0;
-        try {
-            int dash = id.lastIndexOf('-');
-            if (dash < 0 || dash == id.length() - 1) return 0;
-            return Integer.parseInt(id.substring(dash + 1));
-        } catch (NumberFormatException e) {
-            return 0;
-        }
     }
 
     public AdmissionDTO toDTO(Admission a) {

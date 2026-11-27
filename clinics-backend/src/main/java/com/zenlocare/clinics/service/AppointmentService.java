@@ -4,9 +4,7 @@ import com.zenlocare.clinics.dto.AppointmentConflictDto;
 import com.zenlocare.clinics.dto.AppointmentDto;
 import com.zenlocare.clinics.dto.AppointmentRequest;
 import com.zenlocare.clinics.entity.*;
-import com.zenlocare.clinics.integration.LabsClient;
 import com.zenlocare.clinics.integration.dto.LabsCheckupBookingRequest;
-import com.zenlocare.clinics.integration.dto.LabsCheckupBookingResponse;
 import com.zenlocare.clinics.repository.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
@@ -25,7 +23,6 @@ import java.time.LocalTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
@@ -40,10 +37,11 @@ public class AppointmentService {
         private final DoctorRepository doctorRepository;
         private final PriceListRepository priceListRepository;
         private final UserRepository userRepository;
-        private final LabsClient labsClient;
         private final InvoiceService invoiceService;
         private final GstBillingGuard gstBillingGuard;
         private final InvoiceRepository invoiceRepository;
+        private final HmsNumbers numbers;
+        private final com.zenlocare.clinics.outbox.CheckupBookingOutbox checkupBookingOutbox;
 
         public List<AppointmentDto> getAppointmentsByHospital(UUID hospitalId, LocalDate date) {
                 if (date != null) {
@@ -156,7 +154,7 @@ public class AppointmentService {
                         }
                 } else if (request.getEmergencyPatientName() != null && !request.getEmergencyPatientName().isBlank()) {
                         String[] parts = request.getEmergencyPatientName().trim().split("\\s+", 2);
-                        String uhid = generateUhid(hospital.getId());
+                        String uhid = numbers.uhid(hospital);
                         patient = patientRepository.save(Patient.builder()
                                         .hospital(hospital)
                                         .uhid(uhid)
@@ -195,13 +193,18 @@ public class AppointmentService {
                                 ? apptTime.plusMinutes(doctor.getSlotDurationMin() != null ? doctor.getSlotDurationMin() : 15)
                                 : apptTime.plusMinutes(15);
 
-                // Check for slot collisions (only when doctor is assigned)
+                // Check for slot collisions (only when doctor is assigned). This gives the friendly message;
+                // the database's exclusion constraint (V15 ex_appointments_doctor_slot) is the invariant and
+                // decides when two bookings race — see the saveAndFlush below.
                 if (doctor != null) {
                         long overlappingCount = appointmentRepository.countOverlappingAppointments(
                                         doctor.getId(), request.getApptDate(), apptTime, apptEndTime);
                         if (overlappingCount > 0) {
                                 throw new RuntimeException("Slot collision detected for Doctor on the specified date and time.");
                         }
+                }
+                if (request.getPackageId() != null && doctor == null) {
+                        throw new RuntimeException("A health-checkup appointment needs a doctor");
                 }
 
                 // Token number is NOT assigned at creation — the appointment starts in
@@ -210,33 +213,6 @@ public class AppointmentService {
                 // is for today; see {@link #updateAppointmentStatus}. This keeps the
                 // hospital's today-queue dense and sequential (1..100) instead of
                 // gapped by no-shows or future bookings.
-
-                // Auto-create checkup booking via labs if a package is
-                // selected. Labs owns health_checkup_bookings end-to-end now;
-                // HMS only stores the FK UUID on the appointment row. The
-                // @ManyToOne join (and the re-fetch that propped it up
-                // during the migration) is gone — the booking's number,
-                // status, results all live in labs and are surfaced via the
-                // labs UI / the HMS-proxied checkup detail page.
-                UUID checkupBookingId = null;
-                if (request.getPackageId() != null) {
-                        LabsCheckupBookingRequest br = new LabsCheckupBookingRequest();
-                        br.setPatientId(request.getPatientId());
-                        br.setPackageId(request.getPackageId());
-                        br.setDoctorId(doctor.getId());
-                        br.setScheduledDate(request.getApptDate().toString());
-                        br.setScheduledTime(apptTime.toString());
-                        br.setPaymentStatus("PENDING");
-
-                        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-                        String jwt = (auth != null && auth.getCredentials() instanceof String s) ? s : null;
-                        LabsCheckupBookingResponse created = labsClient.createHealthCheckupBooking(br, jwt);
-                        if (created == null || created.getId() == null) {
-                                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
-                                                "Labs returned no booking id for the checkup");
-                        }
-                        checkupBookingId = created.getId();
-                }
 
                 Appointment appointment = Appointment.builder()
                                 .hospital(hospital)
@@ -250,21 +226,46 @@ public class AppointmentService {
                                 .status(Appointment.AppointmentStatus.SCHEDULED)
                                 .chiefComplaint(request.getChiefComplaint())
                                 .priceList(priceList)
-                                .checkupBookingId(checkupBookingId)
                                 .createdBy(createdBy)
                                 .build();
 
-                return AppointmentDto.fromEntity(appointmentRepository.save(appointment));
+                Appointment saved = saveCheckingSlot(appointment);
+
+                // A health-checkup package books a checkup in Labs. That HTTP call no longer runs inside this
+                // transaction: the appointment and an outbox row commit together, and the booking is created
+                // right after commit (same thread, caller's token), with the outbox job retrying any failure.
+                // Labs' booking id lands on appointments.checkup_booking_id when the call succeeds.
+                if (request.getPackageId() != null) {
+                        LabsCheckupBookingRequest br = new LabsCheckupBookingRequest();
+                        br.setPatientId(patient.getId());
+                        br.setPackageId(request.getPackageId());
+                        br.setDoctorId(doctor.getId());
+                        br.setScheduledDate(request.getApptDate().toString());
+                        br.setScheduledTime(apptTime.toString());
+                        br.setPaymentStatus("PENDING");
+                        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+                        String jwt = (auth != null && auth.getCredentials() instanceof String s) ? s : null;
+                        checkupBookingOutbox.enqueue(saved, br, createdBy, jwt);
+                }
+
+                return AppointmentDto.fromEntity(saved);
         }
 
-        private String generateUhid(UUID hospitalId) {
-                String uhid;
-                do {
-                        long value = 10_000_000_000_000L +
-                                        ThreadLocalRandom.current().nextLong(90_000_000_000_000L);
-                        uhid = String.valueOf(value);
-                } while (patientRepository.findByHospitalIdAndUhid(hospitalId, uhid).isPresent());
-                return uhid;
+        /**
+         * Saves and flushes so the database's doctor-slot exclusion constraint speaks now, inside this
+         * transaction, with a message the desk understands. Any other integrity failure propagates as is.
+         */
+        private Appointment saveCheckingSlot(Appointment appointment) {
+                try {
+                        return appointmentRepository.saveAndFlush(appointment);
+                } catch (org.springframework.dao.DataIntegrityViolationException e) {
+                        String m = String.valueOf(e.getMostSpecificCause() != null ? e.getMostSpecificCause().getMessage() : e.getMessage());
+                        if (m.contains("ex_appointments_doctor_slot")) {
+                                throw new com.zenlocare.clinics.exception.ConflictException(
+                                                "Slot collision detected for Doctor on the specified date and time.");
+                        }
+                        throw e;
+                }
         }
 
         // Permitted status transitions — mirrors the frontend STATUS_TRANSITIONS
@@ -313,11 +314,17 @@ public class AppointmentService {
                                         Appointment.AppointmentStatus.COMPLETED,
                                         Appointment.AppointmentStatus.BILLED);
 
-        private static final int TOKEN_CAP_PER_DAY = 100;
+        private static final int TOKEN_CAP_PER_DAY = HmsNumbers.TOKEN_CAP_PER_DAY;
 
+        /**
+         * {@code clientRequestId} is the request's Idempotency-Key. It is needed only when the change moves
+         * money (a cancellation that refunds a paid bill): the refund row stores it, and the controller
+         * replays a retry from that row.
+         */
         @Transactional
         public AppointmentDto updateAppointmentStatus(UUID id, Appointment.AppointmentStatus status,
-                        String cancelledReason, String refundMode, UUID refundBankAccountId, User actor) {
+                        String cancelledReason, String refundMode, UUID refundBankAccountId, User actor,
+                        String clientRequestId) {
                 // findByIdWithRelations hydrates patient + doctor.user + createdBy + hospital
                 // up-front so the DTO mapper below (and any downstream listeners) never
                 // hit a LazyInit/Role proxy if Hibernate auto-flushes between the read
@@ -356,7 +363,7 @@ public class AppointmentService {
                                 Invoice invoice = opt.get();
                                 BigDecimal paid = invoice.getPaidAmount() != null ? invoice.getPaidAmount() : BigDecimal.ZERO;
                                 if (paid.compareTo(BigDecimal.ZERO) > 0) {
-                                        invoiceService.refundInvoicePayment(invoice, paid, refundMode, refundBankAccountId, actor);
+                                        invoiceService.refundInvoicePayment(invoice, paid, refundMode, refundBankAccountId, actor, clientRequestId);
                                         invoice.setStatus(InvoiceStatus.CANCELLED);
                                         invoiceRepository.save(invoice);
                                 } else {
@@ -380,14 +387,9 @@ public class AppointmentService {
                 //   (caller can run "Refresh Tokens" to renumber if real demand exceeds 100).
                 if (TOKEN_ELIGIBLE_STATUSES.contains(status)) {
                         if (appointment.getTokenNumber() == null) {
-                                LocalDate apptDate = appointment.getApptDate();
-                                Integer maxToken = appointmentRepository
-                                                .findMaxTokenNumberByHospitalIdAndApptDate(
-                                                                appointment.getHospital().getId(), apptDate);
-                                int next = (maxToken == null ? 0 : maxToken) + 1;
-                                if (next <= TOKEN_CAP_PER_DAY) {
-                                        appointment.setTokenNumber(next);
-                                }
+                                // Drawn from the hospital's per-day counter (never MAX+1), null past the cap.
+                                appointment.setTokenNumber(numbers.token(appointment.getHospital().getId(),
+                                                appointment.getApptDate()));
                         }
                 } else {
                         // SCHEDULED / CANCELLED / NO_SHOW → release token if held
@@ -396,16 +398,19 @@ public class AppointmentService {
 
                 AppointmentDto result = AppointmentDto.fromEntity(appointmentRepository.save(appointment));
 
-                // CONFIRMED → create invoice with consultation fee immediately
+                // CONFIRMED → the OPD bill with the consultation fee, in this transaction. No catch: a
+                // confirmed appointment without its bill is the bug, and a swallowed persistence failure
+                // inside a joined transaction only came back as a rollback at commit.
                 if (status == Appointment.AppointmentStatus.CONFIRMED) {
-                        try { invoiceService.createAppointmentInvoice(id, true); } catch (Exception ignored) {}
+                        invoiceService.createAppointmentInvoice(id, true);
                 }
 
                 return result;
         }
 
+        /** {@code clientRequestId}: see {@link #updateAppointmentStatus} — required only when a refund is made. */
         @Transactional
-        public AppointmentDto updateAppointment(UUID id, AppointmentRequest request, User actor) {
+        public AppointmentDto updateAppointment(UUID id, AppointmentRequest request, User actor, String clientRequestId) {
                 Appointment appointment = appointmentRepository.findByIdWithRelations(id)
                                 .orElseThrow(() -> new RuntimeException("Appointment not found"));
 
@@ -427,7 +432,7 @@ public class AppointmentService {
                                                         throw new IllegalArgumentException("Existing payments on no-show appointment must either be refunded or forfeited.");
                                                 }
                                                 if (action.equalsIgnoreCase("REFUND")) {
-                                                        invoiceService.refundInvoicePayment(invoice, paid, request.getRefundMode(), request.getRefundBankAccountId(), actor);
+                                                        invoiceService.refundInvoicePayment(invoice, paid, request.getRefundMode(), request.getRefundBankAccountId(), actor, clientRequestId);
                                                         invoice.setStatus(InvoiceStatus.CANCELLED);
                                                         invoiceRepository.save(invoice);
                                                 } else if (action.equalsIgnoreCase("FORFEIT")) {
@@ -535,7 +540,7 @@ public class AppointmentService {
                                         BigDecimal refundAmount = paid.subtract(total);
 
                                         if (refundAmount.compareTo(BigDecimal.ZERO) > 0) {
-                                                invoiceService.refundInvoicePayment(invoice, refundAmount, request.getRefundMode(), request.getRefundBankAccountId(), actor);
+                                                invoiceService.refundInvoicePayment(invoice, refundAmount, request.getRefundMode(), request.getRefundBankAccountId(), actor, clientRequestId);
                                         }
 
                                         // Recompute invoice status
@@ -572,7 +577,7 @@ public class AppointmentService {
 
                 appointment.setUpdatedAt(LocalDateTime.now());
 
-                return AppointmentDto.fromEntity(appointmentRepository.save(appointment));
+                return AppointmentDto.fromEntity(saveCheckingSlot(appointment));
         }
 
         /**
@@ -586,6 +591,10 @@ public class AppointmentService {
         @Transactional
         public int refreshTokensForToday(UUID hospitalId) {
                 LocalDate today = LocalDate.now();
+                // Clear first, then renumber: the (hospital, date, token) unique index would otherwise trip
+                // half-way through when a row takes a number another row still holds. Tokens drawn later
+                // today continue from the day's counter (numbering never derives from this list).
+                appointmentRepository.clearTokens(hospitalId, today);
                 List<Appointment> todays = appointmentRepository
                                 .findByHospitalIdAndApptDateOrderByCreatedAtAsc(hospitalId, today);
 

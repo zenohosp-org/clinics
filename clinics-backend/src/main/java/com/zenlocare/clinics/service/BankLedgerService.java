@@ -1,11 +1,13 @@
 package com.zenlocare.clinics.service;
 
+import com.zenlocare.clinics.entity.BankAccount;
 import com.zenlocare.clinics.entity.BankTransaction;
+import com.zenlocare.clinics.entity.Invoice;
+import com.zenlocare.clinics.exception.BadRequestException;
 import com.zenlocare.clinics.repository.BankAccountRepository;
 import com.zenlocare.clinics.repository.BankTransactionRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -13,68 +15,99 @@ import java.time.LocalDateTime;
 import java.util.UUID;
 
 /**
- * Isolated bank ledger writes — always in their own transaction (REQUIRES_NEW)
- * so a schema mismatch or constraint failure never poisons the caller's transaction.
+ * Every write HMS makes to the Finance ledger ({@code bank_transactions}) goes through here.
+ *
+ * <p>Two rules hold on every path. The bank account must be one of the hospital the document (invoice or
+ * advance) belongs to: the id comes from the request body, and without the check a user of one hospital
+ * could post into another hospital's ledger. And an account that cannot be used refuses the operation —
+ * it never skips the entry, which would leave a payment that looks banked with nothing in the ledger.
+ *
+ * <p>The entry's GSTIN is assigned by the database from the document it points at
+ * ({@code related_entity_type} + {@code related_entity_id}); nothing here sets it.
  */
 @Transactional(readOnly = true)
 @Service
 @RequiredArgsConstructor
 public class BankLedgerService {
 
+    static final String INVOICE = "INVOICE";
+    static final String PATIENT_ADVANCE = "PATIENT_ADVANCE";
+
     private final BankAccountRepository bankAccountRepository;
     private final BankTransactionRepository bankTransactionRepository;
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void creditPayment(UUID bankAccountId, BigDecimal amount,
-                              String description, String referenceNo, UUID relatedEntityId) {
-        creditRow(bankAccountId, amount, description, referenceNo, relatedEntityId);
+    /**
+     * The account, when it is one of {@code hospitalId}'s. An unknown account and another hospital's
+     * account are refused alike, so ids cannot be probed across hospitals. Callers that catch ledger
+     * failures (the counter payment path) call this first, before anything is written.
+     */
+    public BankAccount requireAccount(UUID bankAccountId, UUID hospitalId) {
+        BankAccount account = bankAccountId == null ? null : bankAccountRepository.findById(bankAccountId).orElse(null);
+        if (account == null || hospitalId == null || !hospitalId.equals(account.getHospitalId())) {
+            throw new BadRequestException("Bank account not found for this hospital");
+        }
+        return account;
     }
 
     /**
-     * Same CREDIT write, but with default REQUIRED propagation so it JOINS the
-     * caller's transaction and commits/rolls back with it. Used by the claim
-     * settlement path, where a swallowed ledger failure would leave a settled
-     * invoice with no matching bank credit (see BankLedgerService's REQUIRES_NEW
-     * sibling above and the collectPayment {@code atomicLedger} branch). Any
-     * failure here must propagate — do NOT wrap this call in a log-only catch.
+     * Money received on an invoice. Joins the caller's transaction (REQUIRED) so the payment row, the
+     * invoice status and this ledger entry commit or roll back together: money never lands in one place
+     * without the other. There is no isolated (REQUIRES_NEW) variant any more, and no caller may catch
+     * and log a failure here.
      */
     @Transactional
-    public void creditPaymentRequired(UUID bankAccountId, BigDecimal amount,
-                                      String description, String referenceNo, UUID relatedEntityId) {
-        creditRow(bankAccountId, amount, description, referenceNo, relatedEntityId);
+    public void creditPaymentRequired(UUID bankAccountId, Invoice invoice, BigDecimal amount, String description) {
+        writeInvoiceRow("CREDIT", bankAccountId, invoice, amount, description);
     }
 
-    /** Shared row write; runs in whichever transaction the public entry point opened. */
-    private void creditRow(UUID bankAccountId, BigDecimal amount,
-                           String description, String referenceNo, UUID relatedEntityId) {
-        bankAccountRepository.findById(bankAccountId).ifPresent(account ->
-            bankTransactionRepository.save(BankTransaction.builder()
-                    .hospitalId(account.getHospitalId())
-                    .bankAccountId(bankAccountId)
-                    .amount(amount)
-                    .type("CREDIT")
-                    .description(description)
-                    .referenceNo(referenceNo)
-                    .relatedEntityId(relatedEntityId)
-                    .relatedEntityType("INVOICE")
-                    .transactionDate(LocalDateTime.now())
-                    .build()));
-    }
-
+    /** Money paid back on an invoice (a refund); joins the caller's transaction. */
     @Transactional
-    public void debitPayment(UUID bankAccountId, BigDecimal amount,
-                              String description, String referenceNo, UUID relatedEntityId) {
-        bankAccountRepository.findById(bankAccountId).ifPresent(account ->
-            bankTransactionRepository.save(BankTransaction.builder()
-                    .hospitalId(account.getHospitalId())
-                    .bankAccountId(bankAccountId)
-                    .amount(amount)
-                    .type("DEBIT")
-                    .description(description)
-                    .referenceNo(referenceNo)
-                    .relatedEntityId(relatedEntityId)
-                    .relatedEntityType("INVOICE")
-                    .transactionDate(LocalDateTime.now())
-                    .build()));
+    public void debitPayment(UUID bankAccountId, Invoice invoice, BigDecimal amount, String description) {
+        writeInvoiceRow("DEBIT", bankAccountId, invoice, amount, description);
+    }
+
+    /**
+     * A patient advance received into a bank account; joins the caller's transaction. The entry points
+     * at the advance and carries its receipt number, so Finance can trace it and the database can give
+     * it the hospital-services GSTIN.
+     */
+    @Transactional
+    public void creditAdvance(UUID bankAccountId, UUID hospitalId, UUID advanceId, String receiptNumber,
+                              BigDecimal amount) {
+        requireAccount(bankAccountId, hospitalId);
+        bankTransactionRepository.save(BankTransaction.builder()
+                .hospitalId(hospitalId)
+                .bankAccountId(bankAccountId)
+                .amount(amount)
+                .type("CREDIT")
+                .description("Advance — " + receiptNumber)
+                .referenceNo(receiptNumber)
+                .relatedEntityId(advanceId)
+                .relatedEntityType(PATIENT_ADVANCE)
+                .transactionDate(LocalDateTime.now())
+                .build());
+    }
+
+    /** Shared invoice row write; runs in whichever transaction the public entry point opened. */
+    private void writeInvoiceRow(String type, UUID bankAccountId, Invoice invoice, BigDecimal amount,
+                                 String description) {
+        UUID hospitalId = hospitalIdOf(invoice);
+        requireAccount(bankAccountId, hospitalId);
+        bankTransactionRepository.save(BankTransaction.builder()
+                .hospitalId(hospitalId)
+                .bankAccountId(bankAccountId)
+                .amount(amount)
+                .type(type)
+                .description(description)
+                .referenceNo(invoice.getInvoiceNumber())
+                .relatedEntityId(invoice.getId())
+                .relatedEntityType(INVOICE)
+                .transactionDate(LocalDateTime.now())
+                .build());
+    }
+
+    /** The hospital an invoice belongs to; null when it has none (which no account can match). */
+    public static UUID hospitalIdOf(Invoice invoice) {
+        return invoice.getHospital() != null ? invoice.getHospital().getId() : null;
     }
 }

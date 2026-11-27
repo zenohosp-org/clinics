@@ -95,6 +95,8 @@ public class BloodBankService {
     private final AdmissionRepository admissionRepository;
     private final UserRepository userRepository;
     private final BillingUnits billingUnits;
+    private final HmsNumbers numbers;
+    private final jakarta.persistence.EntityManager entityManager;
 
     // ───── Lookups ────────────────────────────────────────────────────
 
@@ -137,8 +139,7 @@ public class BloodBankService {
         Hospital hospital = hospitalRepository.findById(hospitalId)
                 .orElseThrow(() -> new ResourceNotFoundException("Hospital not found"));
 
-        long existing = donorRepo.countByHospital_Id(hospitalId);
-        String donorCode = "DON-" + String.format("%04d", existing + 1);
+        String donorCode = numbers.donorCode(hospitalId);
 
         BloodDonor donor = BloodDonor.builder()
                 .hospital(hospital)
@@ -234,17 +235,10 @@ public class BloodBankService {
      * (hospital, bag_number) check on insert.
      */
     public String generateNextBagNumber(UUID hospitalId) {
-        String prefix = "BG-" + LocalDate.now().getYear() + "-";
-        String max = unitRepo.findMaxBagNumberWithPrefix(hospitalId, prefix);
-        int next = 1;
-        if (max != null && max.length() > prefix.length()) {
-            try {
-                next = Integer.parseInt(max.substring(prefix.length())) + 1;
-            } catch (NumberFormatException ignored) {
-                // legacy non-numeric suffix — fall back to 1, uniqueness check will retry
-            }
-        }
-        return prefix + String.format("%04d", next);
+        // Drawn from the hospital's counter (hms.bag, per year). The register modal previews this and
+        // sends it back, so a bag registered from the preview uses the number already drawn; an abandoned
+        // preview leaves a gap, which an operational series may have.
+        return numbers.bagNumber(hospitalId);
     }
 
     @Transactional
@@ -377,6 +371,14 @@ public class BloodBankService {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Only AVAILABLE or RESERVED units can be issued; this bag is " + unit.getStatusCode());
         }
+        // The database decides who issues the bag: one conditional UPDATE flips AVAILABLE/RESERVED → ISSUED
+        // and only the request that flipped it continues to bill. The check above is the friendly message
+        // for the common case; two issues at once both pass it, and the loser stops here.
+        if (unitRepo.claimForIssue(unitId, hospitalId) != 1) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "This bag was just issued by another request");
+        }
+        entityManager.refresh(unit);
         if (unit.getExpiryDate() != null && unit.getExpiryDate().isBefore(LocalDate.now())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Cannot issue an expired bag — mark it EXPIRED first");

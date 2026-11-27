@@ -48,15 +48,11 @@ public class InvoicePayment {
     private User collectedByUser;
 
     /**
-     * End-to-end idempotency token, supplied by the finance app when issuing a
-     * refund (or any payment write that must be retry-safe). Nullable so the
-     * column is purely additive over the existing schema — historical rows and
-     * the IPD finalize collect path leave it null. UNIQUE so a retried refund
-     * POST returns the original row instead of double-debiting.
-     *
-     * PostgreSQL allows multiple NULLs under a UNIQUE constraint, so existing
-     * rows backfill cleanly when Hibernate adds the column.
+     * The client's {@code Idempotency-Key} for the request that created this row (a collection or a
+     * refund), so a retry returns this row instead of writing a second one. Opaque, 16–128 characters
+     * (see IdempotentWrites.requireKey); unique when present (V15 partial index). Null on rows written
+     * before keys existed.
      */
-    @Column(name = "client_request_id", unique = true)
-    private UUID clientRequestId;
+    @Column(name = "client_request_id", length = 128)
+    private String clientRequestId;
 }

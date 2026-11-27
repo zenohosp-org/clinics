@@ -117,6 +117,16 @@ public class Patient {
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
+    /**
+     * Optimistic-lock cursor (V15). The one-time registration fee is claimed with a conditional UPDATE
+     * (PatientRepository.claimRegistrationFee) that bumps this, so a stale save elsewhere cannot write
+     * {@code registrationFeePaid = false} back over a charged fee.
+     */
+    @Version
+    @Column(name = "version", nullable = false)
+    @Builder.Default
+    private Long version = 0L;
+
     @PrePersist
     protected void onCreate() {
         createdAt = LocalDateTime.now();

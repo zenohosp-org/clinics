@@ -71,10 +71,14 @@ public interface AppointmentRepository extends JpaRepository<Appointment, UUID> 
      * eligible status. Returns null when the queue is empty (caller treats
      * null as zero → first token is 1).
      */
-    @Query("SELECT MAX(a.tokenNumber) FROM Appointment a " +
-           "WHERE a.hospital.id = :hospitalId AND a.apptDate = :apptDate AND a.tokenNumber IS NOT NULL")
-    Integer findMaxTokenNumberByHospitalIdAndApptDate(
-            @Param("hospitalId") UUID hospitalId, @Param("apptDate") LocalDate apptDate);
+    /**
+     * Clears every token of a hospital's day before "Refresh Tokens" renumbers it, so the renumbering
+     * never trips the (hospital, date, token) unique index half-way through.
+     */
+    @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("UPDATE Appointment a SET a.tokenNumber = null WHERE a.hospital.id = :hospitalId AND a.apptDate = :apptDate "
+           + "AND a.tokenNumber IS NOT NULL")
+    int clearTokens(@Param("hospitalId") UUID hospitalId, @Param("apptDate") LocalDate apptDate);
 
     /**
      * Today's appointments for a hospital, ordered by booking time (createdAt

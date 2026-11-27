@@ -73,4 +73,14 @@ public class PatientAdvance {
     @Column(name = "created_at", updatable = false, nullable = false)
     @Builder.Default
     private LocalDateTime createdAt = LocalDateTime.now();
+
+    /** The client's Idempotency-Key for the collection that created this advance; unique per hospital (V15). */
+    @Column(name = "client_request_id", length = 128, updatable = false)
+    private String clientRequestId;
+
+    /** Two bills settling against the same advance at once: the second write fails with 409 instead of overwriting. */
+    @Version
+    @Column(name = "version", nullable = false)
+    @Builder.Default
+    private Long version = 0L;
 }
