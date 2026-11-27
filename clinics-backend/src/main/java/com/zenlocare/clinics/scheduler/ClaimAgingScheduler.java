@@ -5,6 +5,7 @@ import com.zenlocare.clinics.repository.InvoiceClaimRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -44,6 +45,8 @@ public class ClaimAgingScheduler {
 
     /** 06:00 IST daily. */
     @Scheduled(cron = "0 0 6 * * *")
+    // Once a day across every HMS + Clinics instance (same lock name in both apps).
+    @SchedulerLock(name = "hms.claim-aging", lockAtMostFor = "PT23H", lockAtLeastFor = "PT23H")
     public void flagStaleClaims() {
         log.info("[ClaimAging] Starting stale-claim scan (threshold {} days)...", thresholdDays);
         try {

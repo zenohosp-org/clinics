@@ -10,6 +10,7 @@ import com.zenlocare.clinics.repository.PatientRecordRepository;
 import com.zenlocare.clinics.repository.PrescriptionItemRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,6 +32,8 @@ public class PrescriptionExpiryJob {
      * configured expiry window and marks unsold lines as NOT_DISPENSED.
      */
     @Scheduled(cron = "0 0 * * * *")
+    // Once an hour across every HMS + Clinics instance (same lock name in both apps).
+    @SchedulerLock(name = "hms.prescription-expiry", lockAtMostFor = "PT55M", lockAtLeastFor = "PT50M")
     @Transactional
     public void expireOldOpdPrescriptions() {
         log.info("Running OPD Prescription auto-expiry job...");

@@ -6,6 +6,7 @@ import com.zenlocare.clinics.service.AppointmentService;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -37,6 +38,8 @@ public class TokenResetScheduler {
 
     /** Daily at 00:00 local time. */
     @Scheduled(cron = "0 0 0 * * *")
+    // Once a day across every HMS + Clinics instance (same lock name in both apps).
+    @SchedulerLock(name = "hms.token-reset", lockAtMostFor = "PT23H", lockAtLeastFor = "PT23H")
     public void resetDailyTokens() {
         log.info("[TokenResetScheduler] Starting daily token reset...");
 

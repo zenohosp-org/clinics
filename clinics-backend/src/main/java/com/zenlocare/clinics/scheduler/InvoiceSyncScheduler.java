@@ -7,6 +7,7 @@ import com.zenlocare.clinics.service.SmartBillingService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -33,6 +34,8 @@ public class InvoiceSyncScheduler {
      * and recalculates their estimated totals using SmartBillingService.
      */
     @Scheduled(fixedRate = 1800000)   // 1800000ms = 30 minutes
+    // Once per 30 min across every HMS + Clinics instance (same lock name in both apps).
+    @SchedulerLock(name = "hms.invoice-sync", lockAtMostFor = "PT29M", lockAtLeastFor = "PT28M")
     public void syncIpdEstimates() {
 
         log.info("[InvoiceSyncScheduler] Starting IPD estimate sync...");
