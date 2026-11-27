@@ -3,6 +3,7 @@ package com.zenlocare.clinics.security;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpStatus;
@@ -24,12 +25,13 @@ import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
-import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
-import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizationRequestRepository;
+import org.springframework.security.web.context.RequestAttributeSecurityContextRepository;
+import org.springframework.security.web.savedrequest.NullRequestCache;
 
 import java.io.IOException;
 import java.util.List;
 
+@Slf4j
 @Configuration
 @EnableWebSecurity
 @EnableMethodSecurity
@@ -39,15 +41,19 @@ public class SecurityConfig {
     private final JwtAuthFilter jwtAuthFilter;
     private final DirectorySsoSuccessHandler directorySsoSuccessHandler;
     private final CustomOAuth2UserService customOAuth2UserService;
+    private final HttpCookieOAuth2AuthorizationRequestRepository authorizationRequestRepository;
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         http
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
                 .csrf(csrf -> csrf.disable())
-                // Explicitly allow sessions for the OAuth2 handshake, but stay stateless for APIs
-                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED))
-                .securityContext(context -> context.securityContextRepository(new HttpSessionSecurityContextRepository()))
+                // No HttpSession anywhere, so any instance can serve any request. Every request is
+                // authenticated from the sso_token cookie/JWT (JwtAuthFilter); the OAuth2 handshake
+                // keeps its state in a signed cookie (HttpCookieOAuth2AuthorizationRequestRepository).
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .securityContext(context -> context.securityContextRepository(new RequestAttributeSecurityContextRepository()))
+                .requestCache(cache -> cache.requestCache(new NullRequestCache()))
                 .authorizeHttpRequests(auth -> auth
                         // Public endpoints — no token required
                         // Self sign-up handed out working tokens; no screen uses it.
@@ -74,8 +80,12 @@ public class SecurityConfig {
                         // with a query-string error code the frontend maps to a
                         // friendly message.
                         .loginPage(frontendUrl + "/login")
-                        .failureUrl(frontendUrl + "/login?error=sso_failed")
-                        .authorizationEndpoint(auth -> auth.authorizationRequestRepository(new HttpSessionOAuth2AuthorizationRequestRepository()))
+                        // A plain redirect: failureUrl()'s handler would park the exception in a new HttpSession.
+                        .failureHandler((request, response, exception) -> {
+                            log.warn("Directory SSO failed: {}", exception.getMessage());
+                            response.sendRedirect(frontendUrl + "/login?error=sso_failed");
+                        })
+                        .authorizationEndpoint(auth -> auth.authorizationRequestRepository(authorizationRequestRepository))
                         .userInfoEndpoint(userInfo -> userInfo.userService(customOAuth2UserService))
                         .successHandler(delegatingOAuth2SuccessHandler()))
                 // API requests get a clean 401 when unauthenticated instead of
