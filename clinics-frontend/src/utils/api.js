@@ -145,6 +145,10 @@ const htmlBodyRedirect = (res) => {
 api.interceptors.response.use(htmlBodyRedirect, unauthorizedRedirect);
 labsApi.interceptors.response.use(htmlBodyRedirect, unauthorizedRedirect);
 financeApi.interceptors.response.use(htmlBodyRedirect, unauthorizedRedirect);
+// Money writes carry the client's Idempotency-Key (hooks/useIdempotencyKey): the backend requires it and
+// replays a retry from the row the first attempt wrote. Never generate the key inside an API function.
+const withKey = (idempotencyKey) => (idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined);
+
 const authApi = {
   login: async (email, password) => {
     const { data } = await api.post("/auth/login", { email, password });
@@ -365,12 +369,15 @@ const appointmentsApi = {
     const { data } = await api.post("/appointments", payload);
     return data;
   },
-  updateStatus: async (id, status, cancelledReason, refundMode, refundBankAccountId) => {
-    const { data } = await api.put(`/appointments/${id}/status`, { status, cancelledReason, refundMode, refundBankAccountId });
+  // A cancellation or edit that refunds a paid bill must carry the key (the backend refuses the refund
+  // without it); other status changes may omit it.
+  updateStatus: async (id, status, cancelledReason, refundMode, refundBankAccountId, idempotencyKey) => {
+    const { data } = await api.put(`/appointments/${id}/status`, { status, cancelledReason, refundMode, refundBankAccountId },
+      withKey(idempotencyKey));
     return data;
   },
-  update: async (id, payload) => {
-    const { data } = await api.put(`/appointments/${id}`, payload);
+  update: async (id, payload, idempotencyKey) => {
+    const { data } = await api.put(`/appointments/${id}`, payload, withKey(idempotencyKey));
     return data;
   },
   // Single-appointment hydration used by the print-consultation page,
@@ -528,12 +535,13 @@ const radiologyApi = {
     const { data } = await labsApi.post("/radiology", payload);
     return data;
   },
-  markScanned: async (id) => {
-    const { data } = await labsApi.patch(`/radiology/${id}/scan`);
+  // Labs requires Idempotency-Key on these writes; pass the caller's useIdempotencyKey value.
+  markScanned: async (id, idempotencyKey) => {
+    const { data } = await labsApi.patch(`/radiology/${id}/scan`, undefined, withKey(idempotencyKey));
     return data;
   },
-  generateReport: async (id, findings, observation) => {
-    const { data } = await labsApi.patch(`/radiology/${id}/report`, { findings, observation });
+  generateReport: async (id, findings, observation, idempotencyKey) => {
+    const { data } = await labsApi.patch(`/radiology/${id}/report`, { findings, observation }, withKey(idempotencyKey));
     return data;
   }
 };
@@ -553,8 +561,9 @@ const invoiceApi = {
     });
     return data;
   },
-  create: async (payload) => {
-    const { data } = await api.post("/invoices", payload);
+  // The server assigns the invoice number; nothing in `payload` names it.
+  create: async (payload, idempotencyKey) => {
+    const { data } = await api.post("/invoices", payload, withKey(idempotencyKey));
     return data;
   },
   getByHospital: async (hospitalId) => {
@@ -579,8 +588,8 @@ const invoiceApi = {
     const { data } = await api.get("/billing/smart-suggestions", { params })
     return data;
   },
-  markAsPaid: async (invoiceId, bankAccountId) => {
-    const { data } = await api.patch(`/billing/invoices/${invoiceId}/pay`, { bankAccountId });
+  markAsPaid: async (invoiceId, bankAccountId, idempotencyKey) => {
+    const { data } = await api.patch(`/billing/invoices/${invoiceId}/pay`, { bankAccountId }, withKey(idempotencyKey));
     return data;
   },
   getDetail: async (id) => {
@@ -609,10 +618,11 @@ const invoiceApi = {
     const { data } = await api.put(`/billing/invoices/${invoiceId}/finalize`, payload);
     return data;
   },
-  collectAndSave: async (invoiceId, payload) => {
-    const { data } = await api.post(`/billing/invoices/${invoiceId}/collect`, payload);
+  collectAndSave: async (invoiceId, payload, idempotencyKey) => {
+    const { data } = await api.post(`/billing/invoices/${invoiceId}/collect`, payload, withKey(idempotencyKey));
     return data;
   },
+  // Writes the bill's running estimate (estimated_total) only; the total is the server's.
   updateEstimate: async (invoiceId, total) => {
     await api.patch(`/billing/invoices/${invoiceId}/estimate`, { total });
   },
@@ -620,8 +630,8 @@ const invoiceApi = {
     const { data } = await api.get(`/billing/patient/${patientId}/invoices`);
     return data;
   },
-  collectPayment: async (invoiceId, payload) => {
-    const { data } = await api.post(`/billing/invoices/${invoiceId}/payments`, payload);
+  collectPayment: async (invoiceId, payload, idempotencyKey) => {
+    const { data } = await api.post(`/billing/invoices/${invoiceId}/payments`, payload, withKey(idempotencyKey));
     return data;
   },
 };
@@ -949,8 +959,8 @@ const patientAdvanceApi = {
     return data;
   },
   // Collect a room/admission advance at IPD admit time (Step 4)
-  createForAdmission: async (admissionId, payload) => {
-    const { data } = await api.post(`/billing/admissions/${admissionId}/advances`, payload);
+  createForAdmission: async (admissionId, payload, idempotencyKey) => {
+    const { data } = await api.post(`/billing/admissions/${admissionId}/advances`, payload, withKey(idempotencyKey));
     return data;
   },
 };
@@ -1153,15 +1163,9 @@ const marApi = {
    * Always generate it inside this function — not on form mount — so an explicit
    * second submission of an already-failed request gets a fresh id.
    */
+  // body.clientRequestId comes from the caller's useIdempotencyKey — one key per attempt, never generated here.
   initiateReturn: (itemId, body) =>
-    api.post(`/ipd/prescription-items/${itemId}/return`, {
-      ...body,
-      clientRequestId:
-        body?.clientRequestId ??
-        (typeof crypto !== "undefined" && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(16).slice(2)}`),
-    }).then((r) => r.data),
+    api.post(`/ipd/prescription-items/${itemId}/return`, body).then((r) => r.data),
 };
 
 const allergyApi = {
@@ -1209,8 +1213,9 @@ const labOrderApi = {
   // Lifecycle transitions (collect / report / cancel) are owned by labs.zenohosp.com
   // and no longer driven from the HMS UI — the investigations tab is read-only.
   // Kept here for programmatic flows / tests and so a revert needs no code change.
-  collect: (orderId)                                  => labsApi.patch(`/lab/${orderId}/collect`).then((r) => r.data),
-  report:  (orderId, { findings, observation })       => labsApi.patch(`/lab/${orderId}/report`, { findings, observation }).then((r) => r.data),
+  // Labs requires Idempotency-Key on collect/report; pass the caller's useIdempotencyKey value.
+  collect: (orderId, idempotencyKey)                  => labsApi.patch(`/lab/${orderId}/collect`, undefined, withKey(idempotencyKey)).then((r) => r.data),
+  report:  (orderId, { findings, observation }, idempotencyKey) => labsApi.patch(`/lab/${orderId}/report`, { findings, observation }, withKey(idempotencyKey)).then((r) => r.data),
   cancel:  (orderId)                                  => labsApi.delete(`/lab/${orderId}`).then((r) => r.data),
 };
 
@@ -1310,14 +1315,16 @@ const labQueueApi = {
   // Lifecycle. The labs service owns the state machine; these just drive it:
   //   PENDING_COLLECTION → (collect) → AWAITING_REPORT → (receive)
   //   → (start) → IN_PROGRESS → (report) → (complete) → REPORT_GENERATED
-  markCollected: (id) => labsApi.patch(`/lab/${id}/collect`).then((r) => r.data),
+  // Labs requires Idempotency-Key on collect/start/report/complete/cancel (not receive); the key is the
+  // caller's useIdempotencyKey value — one per attempt, same on retry, new after success.
+  markCollected: (id, idempotencyKey) => labsApi.patch(`/lab/${id}/collect`, undefined, withKey(idempotencyKey)).then((r) => r.data),
   markReceived: (id) => labsApi.patch(`/lab/${id}/receive`).then((r) => r.data),
-  markStarted: (id) => labsApi.patch(`/lab/${id}/start`).then((r) => r.data),
-  generateReport: (id, findings, observation) =>
-    labsApi.patch(`/lab/${id}/report`, { findings, observation }).then((r) => r.data),
-  markCompleted: (id) => labsApi.patch(`/lab/${id}/complete`).then((r) => r.data),
-  cancelOrder: (id, reason) =>
-    labsApi.patch(`/lab/${id}/cancel`, reason ? { reason } : {}).then((r) => r.data),
+  markStarted: (id, idempotencyKey) => labsApi.patch(`/lab/${id}/start`, undefined, withKey(idempotencyKey)).then((r) => r.data),
+  generateReport: (id, findings, observation, idempotencyKey) =>
+    labsApi.patch(`/lab/${id}/report`, { findings, observation }, withKey(idempotencyKey)).then((r) => r.data),
+  markCompleted: (id, idempotencyKey) => labsApi.patch(`/lab/${id}/complete`, undefined, withKey(idempotencyKey)).then((r) => r.data),
+  cancelOrder: (id, reason, idempotencyKey) =>
+    labsApi.patch(`/lab/${id}/cancel`, reason ? { reason } : {}, withKey(idempotencyKey)).then((r) => r.data),
 };
 
 const collectionApi = {
@@ -1325,7 +1332,7 @@ const collectionApi = {
   queue: () => labsApi.get("/collection/queue").then((r) => r.data),
   forPatient: (patientId) => labsApi.get(`/collection/queue/${patientId}`).then((r) => r.data),
   /** Draw several orders for one patient in a single visit. */
-  bulkCollect: (payload) => labsApi.post("/collection/bulk-collect", payload).then((r) => r.data),
+  bulkCollect: (payload, idempotencyKey) => labsApi.post("/collection/bulk-collect", payload, withKey(idempotencyKey)).then((r) => r.data),
   stats: () => labsApi.get("/collection/stats").then((r) => r.data),
 };
 
@@ -1357,13 +1364,14 @@ const radiologyQueueApi = {
   },
   get: (id) => labsApi.get(`/radiology/${id}`).then((r) => r.data),
   stats: (hospitalId) => labsApi.get("/radiology/stats", { params: { hospitalId } }).then((r) => r.data),
-  markScanned: (id) => labsApi.patch(`/radiology/${id}/scan`).then((r) => r.data),
-  markStarted: (id) => labsApi.patch(`/radiology/${id}/start`).then((r) => r.data),
-  generateReport: (id, findings, impression) =>
-    labsApi.patch(`/radiology/${id}/report`, { findings, impression }).then((r) => r.data),
-  markCompleted: (id) => labsApi.patch(`/radiology/${id}/complete`).then((r) => r.data),
-  cancelOrder: (id, reason) =>
-    labsApi.patch(`/radiology/${id}/cancel`, reason ? { reason } : {}).then((r) => r.data),
+  // Labs requires Idempotency-Key on scan/start/report/complete/cancel.
+  markScanned: (id, idempotencyKey) => labsApi.patch(`/radiology/${id}/scan`, undefined, withKey(idempotencyKey)).then((r) => r.data),
+  markStarted: (id, idempotencyKey) => labsApi.patch(`/radiology/${id}/start`, undefined, withKey(idempotencyKey)).then((r) => r.data),
+  generateReport: (id, findings, impression, idempotencyKey) =>
+    labsApi.patch(`/radiology/${id}/report`, { findings, impression }, withKey(idempotencyKey)).then((r) => r.data),
+  markCompleted: (id, idempotencyKey) => labsApi.patch(`/radiology/${id}/complete`, undefined, withKey(idempotencyKey)).then((r) => r.data),
+  cancelOrder: (id, reason, idempotencyKey) =>
+    labsApi.patch(`/radiology/${id}/cancel`, reason ? { reason } : {}, withKey(idempotencyKey)).then((r) => r.data),
 };
 
 // ══════════════════════════════════════════════════════════════════════════

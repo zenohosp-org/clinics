@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from "react";
+import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import { useNavigate, useLocation } from "react-router-dom";
 import { Calendar as CalendarIcon, Plus, ChevronLeft, ChevronRight, MoreHorizontal, CheckCircle2, XCircle, AlertCircle, AlertTriangle, LogIn, Loader2, PlayCircle, BedDouble, HeartPulse, Search, RefreshCw, Stethoscope, Activity, FlaskConical, Printer, Undo } from "lucide-react";
 import ConsultationModal from "@/components/modals/ConsultationModal";
@@ -627,6 +628,7 @@ function AppointmentsDashboard() {
     }
   }, [doctors, user, location]);
 
+  const statusKey = useIdempotencyKey();
   const handleStatusUpdate = async (id, status, cancelledReason, refundMode, refundBankAccountId) => {
     const snapshot = appointments.find((a) => String(a.id) === id);
     setAppointments((prev) => prev.map((a) => String(a.id) === id ? { ...a, status } : a));
@@ -645,7 +647,10 @@ function AppointmentsDashboard() {
     }
 
     try {
-      const updated = await appointmentsApi.updateStatus(id, status, cancelledReason, refundMode, refundBankAccountId);
+      // A cancellation may refund a paid bill: same key until this attempt succeeds, so a retry never refunds twice.
+      const updated = await appointmentsApi.updateStatus(id, status, cancelledReason, refundMode, refundBankAccountId,
+        status === "CANCELLED" ? statusKey.key() : undefined);
+      if (status === "CANCELLED") statusKey.succeeded();
       notify(`Appointment marked as ${status.replace(/_/g, " ").toLowerCase()}`, "success");
       // Swap in the server's authoritative DTO so any derived fields are fresh.
       if (shouldOpenConsult && updated) {

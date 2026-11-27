@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import { useNavigate } from "react-router-dom";
 import { X, Calendar, Clock, FileText, Search, ChevronLeft, ChevronRight, CheckCircle, AlertTriangle, UserPlus } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
@@ -104,6 +105,7 @@ export default function BookAppointmentModal({ isOpen, onClose, onSuccess, selec
   const [invoice, setInvoice] = useState(null);
   const [bankAccounts, setBankAccounts] = useState([]);
   const [refundMode, setRefundMode] = useState("Cash");
+  const refundKey = useIdempotencyKey();
   const [refundBankAccountId, setRefundBankAccountId] = useState("");
   const [loadingInvoice, setLoadingInvoice] = useState(false);
 
@@ -316,7 +318,10 @@ export default function BookAppointmentModal({ isOpen, onClose, onSuccess, selec
 
       let appointment;
       if (editAppointment) {
-        appointment = await appointmentsApi.update(editAppointment.id, payload);
+        // A no-show refund or a doctor change on a paid bill refunds money: one key per attempt.
+        const refunds = Boolean(editAppointment?.noShowPaymentAction) || hasRefund;
+        appointment = await appointmentsApi.update(editAppointment.id, payload, refunds ? refundKey.key() : undefined);
+        if (refunds) refundKey.succeeded();
         notify("Appointment updated successfully!", "success");
       } else {
         appointment = await appointmentsApi.create(payload);

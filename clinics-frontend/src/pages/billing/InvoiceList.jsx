@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import { invoiceApi, bankApi, claimsApi } from "@/utils/api";
@@ -199,6 +200,7 @@ export function InvoiceDetailModal({ invoiceId, onClose, onInvoiceUpdated }) {
   const [payMethod, setPayMethod] = useState('Cash')
   const [referenceNumber, setReferenceNumber] = useState('')
   const [paying, setPaying] = useState(false)
+  const collectKey = useIdempotencyKey()
 
   const load = async () => {
     setLoading(true)
@@ -245,7 +247,8 @@ export function InvoiceDetailModal({ invoiceId, onClose, onInvoiceUpdated }) {
         bankAccountId: bankAccountId || undefined,
         referenceNumber: referenceNumber || undefined,
         collectedBy: user?.name || user?.email,
-      })
+      }, collectKey.key())
+      collectKey.succeeded()
       setDetail(updated)
       const newBalance = Math.max(0, Number(updated.total || 0) - Number(updated.paidAmount || 0))
       setPayAmount(newBalance > 0 ? newBalance.toFixed(2) : '')
@@ -678,10 +681,12 @@ function MarkAsPaidModal({ invoice, onClose, onPaid }) {
     }).catch(() => {})
   }, [user?.hospitalId])
 
+  const payKey = useIdempotencyKey()
   const handlePay = async () => {
     setSubmitting(true)
     try {
-      await invoiceApi.markAsPaid(invoice.id, bankAccountId || undefined)
+      await invoiceApi.markAsPaid(invoice.id, bankAccountId || undefined, payKey.key())
+      payKey.succeeded()
       notify('Invoice marked as paid — bank account credited', 'success')
       onPaid()
     } catch (err) {

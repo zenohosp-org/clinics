@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { useNotification } from "@/context/NotificationContext";
 import { labQueueApi, labResultApi } from "@/utils/api";
+import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import { FLAG_TONE, flagResult } from "@/utils/labStatus";
 import Modal from "@/components/ui/Modal";
 import Button from "@/components/ui/Button";
@@ -28,6 +29,9 @@ export default function ResultEntryModal({ order, onClose, onSaved }) {
     const [rows, setRows] = useState([]);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
+    // Labs requires Idempotency-Key on report/complete: one key per attempt of each, kept on retry.
+    const reportKey = useIdempotencyKey();
+    const completeKey = useIdempotencyKey();
     const [observation, setObservation] = useState("");
 
     useEffect(() => {
@@ -87,8 +91,10 @@ export default function ResultEntryModal({ order, onClose, onSaved }) {
                 if (alsoComplete) {
                     // The service guards /complete on report data being present,
                     // so the narrative has to be written before completing.
-                    await labQueueApi.generateReport(order.id, null, observation || null);
-                    await labQueueApi.markCompleted(order.id);
+                    await labQueueApi.generateReport(order.id, null, observation || null, reportKey.key());
+                    reportKey.succeeded();
+                    await labQueueApi.markCompleted(order.id, completeKey.key());
+                    completeKey.succeeded();
                     notify("Results saved and report generated", "success");
                 } else {
                     notify("Results saved", "success");

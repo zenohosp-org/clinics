@@ -7,7 +7,7 @@ import { invoiceApi, bankApi, hospitalServiceApi, patientServicesApi, radiologyA
 import InvoiceDeductionNote from '@/components/billing/InvoiceDeductionNote'
 import { useAuth } from '@/context/AuthContext'
 import { useNotification } from '@/context/NotificationContext'
-import { generateInvoiceNumber } from '@/utils/validators'
+import useIdempotencyKey from '@/hooks/useIdempotencyKey'
 import { fmtId } from '@/utils/idFormat'
 import { X, Receipt, AlertCircle, Plus, Trash2, BedDouble, ScanLine, Stethoscope, Pill, FlaskConical, Wrench, Scissors, Landmark, Wallet, IndianRupee, Clock, UserCheck, Ambulance,  } from "lucide-react";
 
@@ -152,7 +152,9 @@ export default function FinalizeIPDBillingModal({ admission, onClose, onFinalize
 
   const [savingBill, setSavingBill] = useState(false)
   const [collectingPayment, setCollectingPayment] = useState(false)
-  const [fallbackInvoiceNo] = useState(generateInvoiceNumber)
+  // One key per attempt for each money action; the server numbers a new bill itself.
+  const saveKey = useIdempotencyKey()
+  const collectKey = useIdempotencyKey()
   // dirty = true once any save/payment hits the server. Lets the parent skip a
   // refetch (and the flicker that comes with it) when the user just opened the
   // modal to view and closed it without making changes.
@@ -578,7 +580,6 @@ export default function FinalizeIPDBillingModal({ admission, onClose, onFinalize
   const hasOpdCarryOver = useMemo(() => items.some(i => i.fromOpd), [items])
 
   const buildPayload = () => ({
-    invoiceNumber: fallbackInvoiceNo,
     hospitalId: user.hospitalId,
     patientId: admission.patientId,
     admissionId: admission.id,
@@ -616,7 +617,8 @@ export default function FinalizeIPDBillingModal({ admission, onClose, onFinalize
       if (finalId) {
         savedInvoice = await invoiceApi.finalizeIPD(finalId, payload)
       } else {
-        savedInvoice = await invoiceApi.create({ ...payload, status: 'UNSETTLED' })
+        savedInvoice = await invoiceApi.create({ ...payload, status: 'UNSETTLED' }, saveKey.key())
+        saveKey.succeeded()
         finalId = savedInvoice.id
         setInvoiceId(finalId)
       }
@@ -665,7 +667,8 @@ export default function FinalizeIPDBillingModal({ admission, onClose, onFinalize
         // Send whatever was selected — backend already handles null gracefully.
         bankAccountId: payBankAccountId || null,
         collectedBy: user?.name || null,
-      })
+      }, collectKey.key())
+      collectKey.succeeded()
 
       const newPayment = { id: Date.now(), amount: amt, paymentMethod: payMethod, paidAt: new Date().toISOString() }
       setExistingPayments(prev => [...prev, newPayment])

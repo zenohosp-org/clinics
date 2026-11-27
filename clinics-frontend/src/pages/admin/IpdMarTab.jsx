@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import { useNotification } from "@/context/NotificationContext";
 import { marApi, drugsApi } from "@/utils/api";
 import { useAuth } from "@/context/AuthContext";
@@ -182,6 +183,7 @@ export default function IpdMarTab({ admissionId, isDischarged, allergies }) {
     const [returnForms, setReturnForms]   = useState({});
     const [returnOpen, setReturnOpen]     = useState({});
     const [returningId, setReturningId]   = useState(null);
+    const returnKey = useIdempotencyKey();
     const [expanded, setExpanded]         = useState({});
     const [savingId, setSavingId]         = useState(null);
     const [stoppingId, setStoppingId]     = useState(null);
@@ -376,6 +378,7 @@ export default function IpdMarTab({ admissionId, isDischarged, allergies }) {
         setReturningId(orderId);
         try {
             const resp = await marApi.initiateReturn(orderId, {
+                clientRequestId: returnKey.key(),
                 stopOrder:   willStop,
                 stopReason:  willStop ? f.stopReason.trim() : undefined,
                 returnQty:   qty,
@@ -388,6 +391,7 @@ export default function IpdMarTab({ admissionId, isDischarged, allergies }) {
                     : undefined,
                 replacement,
             });
+            returnKey.succeeded();
             setReturnOpen((prev)  => ({ ...prev, [orderId]: false }));
             setReturnForms((prev) => ({ ...prev, [orderId]: emptyReturnForm(1, isStopped) }));
             const switchedTo = resp?.replacementDrugName;

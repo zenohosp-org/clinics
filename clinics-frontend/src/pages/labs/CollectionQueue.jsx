@@ -3,6 +3,7 @@ import { Syringe, RefreshCw, CheckCheck } from "lucide-react";
 import { useNotification } from "@/context/NotificationContext";
 import { useAsyncResource } from "@/hooks/useAsyncResource";
 import { collectionApi } from "@/utils/api";
+import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import { fmtId } from "@/utils/idFormat";
 import { timeAgo } from "@/utils/date";
 import PageHeader from "@/components/ui/PageHeader";
@@ -51,6 +52,8 @@ export default function CollectionQueue() {
         return [...byPatient.values()];
     }, [data]);
 
+    // Labs requires Idempotency-Key on bulk-collect: same key while this draw is retried, new after success.
+    const collectKey = useIdempotencyKey();
     const collectAll = useCallback(
         async (group) => {
             setBusyPatient(group.patientId ?? group.patientUhid);
@@ -58,7 +61,8 @@ export default function CollectionQueue() {
                 await collectionApi.bulkCollect({
                     patientId: group.patientId,
                     labOrderIds: group.orders.map((o) => o.id),
-                });
+                }, collectKey.key());
+                collectKey.succeeded();
                 notify(
                     `Collected ${group.orders.length} sample${group.orders.length > 1 ? "s" : ""} for ${group.patientName}`,
                     "success"

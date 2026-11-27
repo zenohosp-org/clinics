@@ -1,5 +1,6 @@
 import { Spinner, CenterLoader } from "@/components/ui/Loader";
 import { useEffect, useState } from "react";
+import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import { useAuth } from "@/context/AuthContext";
 import { useNotification } from "@/context/NotificationContext";
 import { sanitizePhone, sanitizeName } from "@/utils/validators";
@@ -97,6 +98,7 @@ export default function AdmitPatientModal({ onClose, onAdmitted, prefill }) {
     const [selectedBankAccountId, setSelectedBankAccountId] = useState("");
 
     const [submitting, setSubmitting] = useState(false);
+    const advanceKey = useIdempotencyKey();
     const [isBedModalOpen, setIsBedModalOpen] = useState(false);
 
     useEffect(() => {
@@ -219,9 +221,11 @@ export default function AdmitPatientModal({ onClose, onAdmitted, prefill }) {
                         bankAccountId: selectedBankAccountId || null,
                         notes: advanceNotes || null,
                         collectedBy: user?.name || null,
-                    });
-                } catch {
-                    // Advance failure must not block admission success
+                    }, advanceKey.key());
+                    advanceKey.succeeded();
+                } catch (err) {
+                    // The admission stands; the advance can be collected from the IPD billing tab.
+                    notify(err?.response?.data?.message || "Admitted, but the advance was not recorded — collect it in Billing", "warning");
                 }
             }
 

@@ -1,6 +1,7 @@
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useNotification } from "@/context/NotificationContext";
 import { labOrderApi, radiologyApi, investigationsApi } from "@/utils/api";
+import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import { X } from "lucide-react";
 
@@ -43,11 +44,6 @@ const fmtMoney = (n) => `₹${Math.round((Number(n) || 0) * 100) / 100}`;
 // form falls back to one create per test. Either way each test bills on its own.
 const BATCH_ENABLED = import.meta.env.VITE_LABS_BATCH_ORDERS === "true";
 
-const newIdempotencyKey = () =>
-    (typeof crypto !== "undefined" && crypto.randomUUID)
-        ? crypto.randomUUID()
-        : `req-${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-
 export default function RequestInvestigationForm({
     hospitalId,
     patientId,
@@ -68,8 +64,9 @@ export default function RequestInvestigationForm({
 
     // Stable idempotency key for the batch submit — held across retries of the
     // SAME queue so a timeout-then-retry dedupes server-side; reset on success
-    // or any queue change (a different set of tests = a different batch).
-    const idemKeyRef = useRef(null);
+    // or any queue change (a different set of tests = a different batch). The
+    // canonical hook: key() is stable until succeeded() starts a new attempt.
+    const batchKey = useIdempotencyKey();
 
     // Reset when the patient context changes (doctor queue-walks to the next
     // OPD patient without the parent unmounting).
@@ -79,7 +76,7 @@ export default function RequestInvestigationForm({
         setSampleType("");
         setPriority("ROUTINE");
         setKindFilter(defaultKind);
-        idemKeyRef.current = null;
+        batchKey.succeeded();
     }, [patientId, defaultKind]);
 
     const selectedIds = useMemo(
@@ -122,12 +119,12 @@ export default function RequestInvestigationForm({
             setSelected((prev) => [...prev, row]);
         }
         setPendingId("");            // clear the picker for the next pick
-        idemKeyRef.current = null;   // queue changed → new batch identity
+        batchKey.succeeded();   // queue changed → new batch identity
     };
 
     const removeTest = (id) => {
         setSelected((prev) => prev.filter((s) => String(s.id) !== String(id)));
-        idemKeyRef.current = null;   // queue changed → new batch identity
+        batchKey.succeeded();   // queue changed → new batch identity
     };
 
     // Per-test fields shared by the batch payload + the per-order fallback.
@@ -167,7 +164,6 @@ export default function RequestInvestigationForm({
         // requisition only groups them for the queue. Gated until the endpoint
         // ships; the per-order fallback below runs otherwise.
         if (BATCH_ENABLED) {
-            if (!idemKeyRef.current) idemKeyRef.current = newIdempotencyKey();
             setSaving(true);
             try {
                 const res = await investigationsApi.createBatch(
@@ -178,7 +174,7 @@ export default function RequestInvestigationForm({
                         priority,
                         tests: selected.map(toTestItem),
                     },
-                    idemKeyRef.current
+                    batchKey.key()
                 );
                 const n = (res?.labOrderIds?.length || 0) + (res?.radiologyOrderIds?.length || 0)
                     || selected.length;
@@ -188,7 +184,7 @@ export default function RequestInvestigationForm({
                         : `${n} order${n === 1 ? "" : "s"} placed`,
                     "success"
                 );
-                idemKeyRef.current = null; // batch landed → next submit is a new batch
+                batchKey.succeeded(); // batch landed → next submit is a new batch
                 setSelected([]);
                 setPendingId("");
                 onCreated?.(res);

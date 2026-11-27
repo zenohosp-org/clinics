@@ -56,17 +56,10 @@ const calcAge = (dob) => {
   if (m < 0 || (m === 0 && now.getDate() < birth.getDate())) age--;
   return age;
 };
-const generateInvoiceNumber = () => {
-  const now = /* @__PURE__ */ new Date();
-  const dateStr = now.toISOString().slice(0, 10).replace(/-/g, "");
-  const rand = Math.floor(Math.random() * 9e3) + 1e3;
-  return `INV-${dateStr}-${rand}`;
-};
 export {
   calcAge,
   formatDate,
   formatDateTime,
-  generateInvoiceNumber,
   sanitizeName,
   sanitizePhone,
   validateEmail,

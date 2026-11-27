@@ -410,12 +410,21 @@ export default function IPDBilling() {
                         )}
                       </td>
                       <td>
-                        <p className="hms-billing-cell__primary">
-                          {isIPDPending && Number(inv.total) > 0 ? '~' : ''}{fmt(inv.total)}
-                        </p>
-                        {isIPDPending && Number(inv.total) > 0 && (
-                          <p className="hms-billing-cell__estimated">estimated</p>
-                        )}
+                        {/* An open bill shows the running estimate (estimated_total) while it exceeds what is saved. */}
+                        {(() => {
+                          const estimate = Number(inv.estimatedTotal || 0)
+                          const showEstimate = isIPDPending && estimate > Number(inv.total || 0)
+                          return (
+                            <>
+                              <p className="hms-billing-cell__primary">
+                                {showEstimate ? `~${fmt(estimate)}` : fmt(inv.total)}
+                              </p>
+                              {showEstimate && (
+                                <p className="hms-billing-cell__estimated">estimated</p>
+                              )}
+                            </>
+                          )
+                        })()}
                         {(inv.status === 'PARTIAL' || inv.status === 'UNSETTLED') && Number(inv.paidAmount) > 0 && (
                           <p className="hms-billing-cell__paid">{fmt(inv.paidAmount)} paid</p>
                         )}

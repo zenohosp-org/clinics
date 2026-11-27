@@ -6,7 +6,7 @@ import SearchableSelect from '@/components/ui/SearchableSelect'
 import {
   patientApi, invoiceApi, bankApi, doctorsApi, hospitalServiceApi, gstRateApi
 } from '@/utils/api'
-import { generateInvoiceNumber } from '@/utils/validators'
+import useIdempotencyKey from '@/hooks/useIdempotencyKey'
 import { fmtId } from '@/utils/idFormat'
 import Barcode from '@/components/ui/Barcode'
 import { X, Info, Search, Plus, Trash2, Printer, BedDouble, ScanLine, Stethoscope, FlaskConical, Pill, Wrench, Sparkles, CheckCircle2, Landmark, User } from "lucide-react";
@@ -67,7 +67,8 @@ export default function CreateInvoiceModal({ onClose, onCreated }) {
   const [notes, setNotes] = useState('')
   const [saving, setSaving] = useState(false)
 
-  const [invoiceNo] = useState(generateInvoiceNumber)
+  // The server numbers the bill; the browser only identifies its attempt.
+  const { key: idempotencyKey, succeeded: attemptSucceeded } = useIdempotencyKey()
   const [bankAccounts, setBankAccounts] = useState([])
   const [bankAccountId, setBankAccountId] = useState('')
   const [gstRates, setGstRates] = useState([])
@@ -215,7 +216,6 @@ export default function CreateInvoiceModal({ onClose, onCreated }) {
     setSaving(true)
     try {
       await invoiceApi.create({
-        invoiceNumber: invoiceNo,
         hospitalId: user.hospitalId,
         patientId: patient.id,
         subtotal,
@@ -237,7 +237,8 @@ export default function CreateInvoiceModal({ onClose, onCreated }) {
           radiologyOrderId: i.radiologyOrderId ?? undefined,
           appointmentId: i.appointmentId ?? undefined,
         })),
-      })
+      }, idempotencyKey())
+      attemptSucceeded()
       notify('Invoice created successfully', 'success')
       onCreated?.()
       onClose()
@@ -262,7 +263,7 @@ export default function CreateInvoiceModal({ onClose, onCreated }) {
             <div>
               <h2 className="hms-inv-modal__title">Create New Invoice</h2>
               <p className="hms-inv-modal__sub">
-                Invoice #{invoiceNo} · Smart billing with auto-detection
+                New invoice · Smart billing with auto-detection
               </p>
             </div>
             <button onClick={onClose} className="zu-modal-close">
@@ -676,7 +677,7 @@ export default function CreateInvoiceModal({ onClose, onCreated }) {
             <p className="hms-inv-print__hospital">{user?.hospitalName}</p>
           </div>
           <div>
-            <p className="hms-inv-print__no">#{invoiceNo}</p>
+            <p className="hms-inv-print__no">—</p>
             <p className="hms-inv-print__date">{new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })}</p>
           </div>
         </div>
@@ -686,10 +687,7 @@ export default function CreateInvoiceModal({ onClose, onCreated }) {
           <p className="hms-inv-print__billto-uhid">{fmtId(patient?.uhid)}</p>
         </div>
         <div className="hms-inv-print__barcode">
-          <Barcode
-            value={invoiceNo}
-            height={40}
-          />
+          {/* The server-issued number is on the saved bill; nothing to encode before it exists. */}
         </div>
         <table className="hms-inv-print__table">
           <thead>
