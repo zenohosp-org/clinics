@@ -1,14 +1,16 @@
 package com.zenlocare.clinics.service;
 
 import com.zenlocare.clinics.exception.BadRequestException;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 
 /**
  * Who issues a bill. Directory decides: every hospital has a "hospital services" billing unit, and a service
@@ -20,7 +22,6 @@ import java.util.concurrent.ConcurrentHashMap;
  * on the line's own bill when the two differ instead of being refused by the database.
  */
 @Component
-@RequiredArgsConstructor
 public class BillingUnits {
 
     public static final String LAB = "LAB";
@@ -39,12 +40,32 @@ public class BillingUnits {
         }
     }
 
-    /** What a unit is, for display. A unit's type and service line never change, so this is cached for good. */
+    /** What a unit is, for display. Cached per instance for {@link #LABEL_TTL} (see {@link #label}). */
     public record UnitLabel(String name, boolean separate) {
     }
 
+    /**
+     * How long an instance keeps a unit's display label. Short, so a service line renamed in Directory shows
+     * the same name on every instance within minutes; labels are display-only, billing decisions never read them.
+     */
+    static final Duration LABEL_TTL = Duration.ofMinutes(5);
+
+    private record CachedLabel(UnitLabel label, long expiresAtNanos) {
+    }
+
     private final JdbcTemplate jdbcTemplate;
-    private final Map<UUID, UnitLabel> labels = new ConcurrentHashMap<>();
+    private final LongSupplier nanoClock;
+    private final Map<UUID, CachedLabel> labels = new ConcurrentHashMap<>();
+
+    @Autowired
+    public BillingUnits(JdbcTemplate jdbcTemplate) {
+        this(jdbcTemplate, System::nanoTime);
+    }
+
+    BillingUnits(JdbcTemplate jdbcTemplate, LongSupplier nanoClock) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.nanoClock = nanoClock;
+    }
 
     /** The unit that issues bills for {@code serviceLine} (null = a hospital service), or null if none is set up. */
     public IssuingUnit issuingUnit(UUID hospitalId, String serviceLine) {
@@ -95,10 +116,17 @@ public class BillingUnits {
         if (billingUnitId == null) {
             return null;
         }
-        return labels.computeIfAbsent(billingUnitId, id -> jdbcTemplate.query(
+        long now = nanoClock.getAsLong();
+        CachedLabel cached = labels.get(billingUnitId);
+        if (cached != null && now - cached.expiresAtNanos() < 0) {
+            return cached.label();
+        }
+        UnitLabel label = jdbcTemplate.query(
                 "SELECT u.unit_type, coalesce(l.name, 'Hospital services') AS name FROM gst_billing_units u "
                         + "LEFT JOIN gst_service_lines l ON l.code = u.service_line WHERE u.id = ?",
                 (rs, i) -> new UnitLabel(rs.getString("name"), UNIT_TYPE_SERVICE_LINE.equals(rs.getString("unit_type"))),
-                id).stream().findFirst().orElse(new UnitLabel("Hospital services", false)));
+                billingUnitId).stream().findFirst().orElse(new UnitLabel("Hospital services", false));
+        labels.put(billingUnitId, new CachedLabel(label, now + LABEL_TTL.toNanos()));
+        return label;
     }
 }
