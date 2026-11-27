@@ -18,6 +18,7 @@
 	<properties>
 		<java.version>21</java.version>
 		<lombok.version>1.18.38</lombok.version>
+		<shedlock.version>6.10.0</shedlock.version>
 	</properties>
 
 	<dependencies>
@@ -84,6 +85,20 @@
 			<groupId>org.postgresql</groupId>
 			<artifactId>postgresql</artifactId>
 			<scope>runtime</scope>
+		</dependency>
+
+		<!-- ShedLock — each @Scheduled job and boot-time seeder runs on one
+		     instance at a time, across every instance of HMS and Clinics. Lock
+		     rows live in the shared `shedlock` table (HMS Flyway V14). -->
+		<dependency>
+			<groupId>net.javacrumbs.shedlock</groupId>
+			<artifactId>shedlock-spring</artifactId>
+			<version>${shedlock.version}</version>
+		</dependency>
+		<dependency>
+			<groupId>net.javacrumbs.shedlock</groupId>
+			<artifactId>shedlock-provider-jdbc-template</artifactId>
+			<version>${shedlock.version}</version>
 		</dependency>
 
 		<!-- Jackson Hibernate6 module — serializes lazy proxies without ByteBuddy errors -->
