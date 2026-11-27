@@ -4,6 +4,7 @@ import com.zenlocare.clinics.entity.Vaccine;
 import com.zenlocare.clinics.repository.VaccineRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import net.javacrumbs.shedlock.core.LockingTaskExecutor;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.stereotype.Component;
 
@@ -24,9 +25,17 @@ import java.util.List;
 public class VaccineCatalogSeeder implements CommandLineRunner {
 
     private final VaccineRepository vaccineRepository;
+    private final LockingTaskExecutor lockingTaskExecutor;
+
+    /** Clinics-only seed: one instance at a time, so two booting instances can't both see an empty catalog. */
+    static final String LOCK_NAME = "clinics.boot.vaccine-catalog";
 
     @Override
     public void run(String... args) {
+        SchedulerLockConfig.runBootTask(lockingTaskExecutor, LOCK_NAME, this::seed);
+    }
+
+    void seed() {
         if (vaccineRepository.count() > 0) {
             return;
         }

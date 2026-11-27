@@ -2,6 +2,7 @@ package com.zenlocare.clinics.config;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import net.javacrumbs.shedlock.core.LockingTaskExecutor;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.core.annotation.Order;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -33,9 +34,17 @@ import org.springframework.stereotype.Component;
 public class RoomTypeConfigDedupeRunner implements CommandLineRunner {
 
     private final JdbcTemplate jdbc;
+    private final LockingTaskExecutor lockingTaskExecutor;
+
+    /** Suite-wide (HMS and Clinics run the same cleanup on the same table): one instance at a time. */
+    static final String LOCK_NAME = "hms.boot.room-type-config-dedupe";
 
     @Override
     public void run(String... args) {
+        SchedulerLockConfig.runBootTask(lockingTaskExecutor, LOCK_NAME, this::dedupe);
+    }
+
+    void dedupe() {
         // Dedupe — keep the earliest row per (hospital_id, code) pair, drop
         // every other duplicate. ctid is used for tie-breaking when rows
         // share a created_at. IS NOT DISTINCT FROM gives NULL-safe equality
