@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { buildTimeSlots } from "../../utils/appointmentSlots";
 import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import { useNavigate } from "react-router-dom";
 import { X, Calendar, Clock, FileText, Search, ChevronLeft, ChevronRight, CheckCircle, AlertTriangle, UserPlus } from "lucide-react";
@@ -151,6 +152,19 @@ export default function BookAppointmentModal({ isOpen, onClose, onSuccess, selec
 
   const patientRef = useRef(null);
   const doctorRef = useRef(null);
+  const slotListRef = useRef(null);
+
+  // With the whole day listed, open the time list at the chosen slot, else the first one still bookable
+  // (today: the next free slot), instead of at midnight.
+  useEffect(() => {
+    const list = slotListRef.current;
+    if (!isOpen || !list) return;
+    const frame = requestAnimationFrame(() => {
+      const target = list.querySelector(".hms-book-slot.is-on") || list.querySelector(".hms-book-slot:not(:disabled)");
+      if (target) list.scrollTop += target.getBoundingClientRect().top - list.getBoundingClientRect().top - 4;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [isOpen, doctorId, apptDate, doctorAppointments]);
   const [isLoading, setIsLoading] = useState(false);
   const [errors, setErrors] = useState({});
 
@@ -358,41 +372,9 @@ export default function BookAppointmentModal({ isOpen, onClose, onSuccess, selec
     setErrors({});
   };
 
-  const generateTimeSlots = () => {
-    const slotDuration = selectedDoctor?.slotDurationMin || 30;
-    const toMin = t => { const [hh, mm] = t.split(':').map(Number); return hh * 60 + mm; };
-    const slots = [];
-    let totalMin = 9 * 60;
-
-    const now = new Date();
-    const localNow = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
-    const todayStr = localNow.toISOString().split("T")[0];
-    const isToday = apptDate === todayStr;
-    const currentMin = now.getHours() * 60 + now.getMinutes();
-
-    while (totalMin < 18 * 60) {
-      const h = Math.floor(totalMin / 60);
-      const m = totalMin % 60;
-      const timeStr = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:00`;
-      const hour12 = h > 12 ? h - 12 : h === 0 ? 12 : h;
-      const ampm = h >= 12 ? "PM" : "AM";
-      const displayTime = `${String(hour12).padStart(2, "0")}:${String(m).padStart(2, "0")} ${ampm}`;
-      const slotStart = totalMin;
-      const slotEnd = totalMin + slotDuration;
-
-      const isPast = isToday && slotStart <= currentMin;
-
-      const isBooked = doctorAppointments.some(a => {
-        if (!a.apptTime) return false;
-        const aStart = toMin(a.apptTime);
-        const aEnd = a.apptEndTime ? toMin(a.apptEndTime) : aStart + slotDuration;
-        return slotStart < aEnd && slotEnd > aStart;
-      });
-      slots.push({ timeStr, displayTime, isBooked, isPast });
-      totalMin += slotDuration;
-    }
-    return slots;
-  };
+  const generateTimeSlots = () => buildTimeSlots({
+    slotDuration: selectedDoctor?.slotDurationMin || 30, apptDate, doctorAppointments,
+  });
 
   const formatDisplayDate = (d) => {
     if (!d) return "";
@@ -668,7 +650,7 @@ export default function BookAppointmentModal({ isOpen, onClose, onSuccess, selec
                     </div>
                   ) : (
                     <div className="hms-book-time-list">
-                      <div className="hms-book-time-list__inner">
+                      <div className="hms-book-time-list__inner" ref={slotListRef}>
                         {timeSlots.map(slot => {
                           const on = apptTime === slot.timeStr;
                           return (
