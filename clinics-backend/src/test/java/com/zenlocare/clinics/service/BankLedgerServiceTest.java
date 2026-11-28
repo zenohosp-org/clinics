@@ -31,6 +31,7 @@ class BankLedgerServiceTest {
 
     @Mock BankAccountRepository bankAccountRepository;
     @Mock BankTransactionRepository bankTransactionRepository;
+    @Mock com.zenlocare.clinics.outbox.LedgerPostingOutbox ledgerPostingOutbox;
     @InjectMocks BankLedgerService ledger;
 
     private final Hospital hospital = Hospital.builder().id(UUID.randomUUID()).build();
@@ -55,7 +56,7 @@ class BankLedgerServiceTest {
     void aPaymentIsCreditedAgainstTheInvoiceInItsOwnHospital() {
         UUID accountId = account(hospital);
 
-        ledger.creditPaymentRequired(accountId, invoice, new BigDecimal("750.00"), "Payment — INV-1");
+        ledger.creditPaymentRequired(accountId, invoice, new BigDecimal("750.00"), "Payment — INV-1", "UPI");
 
         BankTransaction row = written();
         assertEquals("CREDIT", row.getType());
@@ -72,7 +73,7 @@ class BankLedgerServiceTest {
     void aRefundIsDebitedAgainstTheInvoice() {
         UUID accountId = account(hospital);
 
-        ledger.debitPayment(accountId, invoice, new BigDecimal("120.00"), "Refund — INV-1");
+        ledger.debitPayment(accountId, invoice, new BigDecimal("120.00"), "Refund — INV-1", "UPI");
 
         BankTransaction row = written();
         assertEquals("DEBIT", row.getType());
@@ -86,10 +87,10 @@ class BankLedgerServiceTest {
         UUID foreign = account(otherHospital);
         BigDecimal amount = new BigDecimal("100.00");
 
-        assertThrows(BadRequestException.class, () -> ledger.creditPaymentRequired(foreign, invoice, amount, "x"));
-        assertThrows(BadRequestException.class, () -> ledger.debitPayment(foreign, invoice, amount, "x"));
+        assertThrows(BadRequestException.class, () -> ledger.creditPaymentRequired(foreign, invoice, amount, "x", "UPI"));
+        assertThrows(BadRequestException.class, () -> ledger.debitPayment(foreign, invoice, amount, "x", "UPI"));
         assertThrows(BadRequestException.class,
-                () -> ledger.creditAdvance(foreign, hospital.getId(), UUID.randomUUID(), "ADV-1", amount));
+                () -> ledger.creditAdvance(foreign, hospital.getId(), UUID.randomUUID(), "ADV-1", amount, "UPI"));
         assertThrows(BadRequestException.class, () -> ledger.requireAccount(foreign, hospital.getId()));
         verify(bankTransactionRepository, never()).save(any());
     }
@@ -100,10 +101,10 @@ class BankLedgerServiceTest {
         when(bankAccountRepository.findById(unknown)).thenReturn(Optional.empty());
 
         BadRequestException e = assertThrows(BadRequestException.class,
-                () -> ledger.creditPaymentRequired(unknown, invoice, BigDecimal.TEN, "x"));
+                () -> ledger.creditPaymentRequired(unknown, invoice, BigDecimal.TEN, "x", "UPI"));
         assertEquals("Bank account not found for this hospital", e.getMessage());
         assertThrows(BadRequestException.class,
-                () -> ledger.creditAdvance(unknown, hospital.getId(), UUID.randomUUID(), "ADV-1", BigDecimal.TEN));
+                () -> ledger.creditAdvance(unknown, hospital.getId(), UUID.randomUUID(), "ADV-1", BigDecimal.TEN, "UPI"));
         verify(bankTransactionRepository, never()).save(any());
     }
 
@@ -113,7 +114,7 @@ class BankLedgerServiceTest {
         Invoice orphan = Invoice.builder().id(UUID.randomUUID()).invoiceNumber("INV-2").build();
 
         assertThrows(BadRequestException.class,
-                () -> ledger.creditPaymentRequired(accountId, orphan, BigDecimal.TEN, "x"));
+                () -> ledger.creditPaymentRequired(accountId, orphan, BigDecimal.TEN, "x", "UPI"));
         verify(bankTransactionRepository, never()).save(any());
     }
 
@@ -122,7 +123,7 @@ class BankLedgerServiceTest {
         UUID accountId = account(hospital);
         UUID advanceId = UUID.randomUUID();
 
-        ledger.creditAdvance(accountId, hospital.getId(), advanceId, "1001-ADV-42-001", new BigDecimal("5000.00"));
+        ledger.creditAdvance(accountId, hospital.getId(), advanceId, "1001-ADV-42-001", new BigDecimal("5000.00"), "UPI");
 
         BankTransaction row = written();
         assertEquals("CREDIT", row.getType());
@@ -146,5 +147,28 @@ class BankLedgerServiceTest {
                 assertFalse(column.updatable(), "gstin must not be updated by HMS");
             }
         }
+    }
+
+    /** Money with no account named is queued for the GSTIN's default account: never skipped, never written blind. */
+    @Test
+    void moneyWithoutANamedAccountIsQueuedNotSkipped() {
+        ledger.creditPaymentRequired(null, invoice, new BigDecimal("100.00"), "Payment — INV-1", "CASH");
+        ledger.debitPayment(null, invoice, new BigDecimal("40.00"), "Refund — INV-1", "CASH");
+        UUID advance = UUID.randomUUID();
+        ledger.creditAdvance(null, hospital.getId(), advance, "ADV-9", new BigDecimal("500.00"), "CASH");
+
+        ArgumentCaptor<com.zenlocare.clinics.outbox.LedgerPostingOutbox.Movement> queued =
+                ArgumentCaptor.forClass(com.zenlocare.clinics.outbox.LedgerPostingOutbox.Movement.class);
+        verify(ledgerPostingOutbox, org.mockito.Mockito.times(3)).enqueue(queued.capture());
+        var m = queued.getAllValues();
+        assertEquals("CREDIT", m.get(0).type());
+        assertEquals("INVOICE", m.get(0).relatedEntityType());
+        assertEquals(invoice.getId(), m.get(0).relatedEntityId());
+        assertEquals(new BigDecimal("100.00"), m.get(0).amount());
+        assertEquals("CASH", m.get(0).paymentMode());
+        assertEquals("DEBIT", m.get(1).type());
+        assertEquals("PATIENT_ADVANCE", m.get(2).relatedEntityType());
+        assertEquals(advance, m.get(2).relatedEntityId());
+        verify(bankTransactionRepository, never()).save(any());
     }
 }

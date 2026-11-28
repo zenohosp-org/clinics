@@ -46,7 +46,11 @@ public class PatientAdvanceService {
                 .notes(notes)
                 .receiptNumber(numbers.receiptNumber(hospital))
                 .build();
-        return patientAdvanceRepository.save(advance);
+        PatientAdvance saved = patientAdvanceRepository.save(advance);
+        // Money taken at registration reaches the books too (it did not): no account is named at the desk, so
+        // it is queued for the default account of the hospital-services GSTIN.
+        bankLedgerService.creditAdvance(null, hospitalId, saved.getId(), saved.getReceiptNumber(), amount, paymentMethod);
+        return saved;
     }
 
     /**
@@ -91,10 +95,8 @@ public class PatientAdvanceService {
         PatientAdvance saved = patientAdvanceRepository.save(advance);
 
         // Same transaction as the advance: a ledger failure refuses the receipt instead of leaving an
-        // advance that looks banked with no entry behind it.
-        if (bankAccountId != null) {
-            bankLedgerService.creditAdvance(bankAccountId, hospitalId, saved.getId(), receiptNumber, amount);
-        }
+        // advance that looks banked with no entry behind it. No account named: queued for the default account.
+        bankLedgerService.creditAdvance(bankAccountId, hospitalId, saved.getId(), receiptNumber, amount, paymentMethod);
         return saved;
     }
 

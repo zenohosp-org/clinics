@@ -52,7 +52,7 @@ class InvoiceServiceIntegrityTest {
     void aLedgerFailureFailsTheCounterPayment() {
         Invoice inv = ipdInvoice("1000.00", "0", "0");
         doThrow(new IllegalStateException("ledger down")).when(bankLedgerService)
-                .creditPaymentRequired(any(), any(), any(), any());
+                .creditPaymentRequired(any(), any(), any(), any(), any());
 
         assertThrows(IllegalStateException.class, () -> service.collectPayment(
                 inv.getId(), new BigDecimal("400.00"), "UPI", accountId, "Desk", null, KEY));
@@ -66,7 +66,7 @@ class InvoiceServiceIntegrityTest {
 
         assertThrows(com.zenlocare.clinics.exception.ConflictException.class, () -> service.collectPayment(
                 inv.getId(), new BigDecimal("400.00"), "Cash", null, "Desk", null, KEY));
-        verify(bankLedgerService, never()).creditPaymentRequired(any(), any(), any(), any());
+        verify(bankLedgerService, never()).creditPaymentRequired(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -115,7 +115,7 @@ class InvoiceServiceIntegrityTest {
         org.mockito.ArgumentCaptor<InvoicePayment> payment = org.mockito.ArgumentCaptor.forClass(InvoicePayment.class);
         verify(invoicePaymentRepository).save(payment.capture());
         assertEquals(KEY, payment.getValue().getClientRequestId());
-        verify(bankLedgerService).creditPaymentRequired(accountId, inv, new BigDecimal("1000.00"), "Payment — 1001-IPD-1");
+        verify(bankLedgerService).creditPaymentRequired(accountId, inv, new BigDecimal("1000.00"), "Payment — 1001-IPD-1", "UPI");
         assertEquals(InvoiceStatus.SETTLED, inv.getStatus());
         assertEquals(new BigDecimal("1000.00"), inv.getTotal());
     }
@@ -124,7 +124,7 @@ class InvoiceServiceIntegrityTest {
     void collectAndSaveLedgerFailureRollsEverythingBackTogether() {
         Invoice inv = ipdInvoice("0", "0", "0");
         doThrow(new IllegalStateException("ledger down")).when(bankLedgerService)
-                .creditPaymentRequired(any(), any(), any(), any());
+                .creditPaymentRequired(any(), any(), any(), any(), any());
 
         assertThrows(IllegalStateException.class, () -> service.collectAndSave(
                 inv.getId(), lines("1000.00"), new BigDecimal("1000.00"), "UPI", accountId, "Desk", null, KEY));
@@ -157,7 +157,7 @@ class InvoiceServiceIntegrityTest {
         inv.setStatus(InvoiceStatus.SETTLED);
 
         assertSame(inv, service.markAsPaid(inv.getId(), accountId, null));
-        verify(bankLedgerService, never()).creditPaymentRequired(any(), any(), any(), any());
+        verify(bankLedgerService, never()).creditPaymentRequired(any(), any(), any(), any(), any());
         verify(invoiceRepository, never()).save(any());
     }
 
@@ -186,5 +186,15 @@ class InvoiceServiceIntegrityTest {
         assertThrows(com.zenlocare.clinics.exception.BadRequestException.class,
                 () -> service.refundInvoicePayment(inv, new BigDecimal("500.00"), "Cash", null, null, null));
         verify(invoicePaymentRepository, never()).save(any());
+    }
+
+    /** Cash at the counter with no account named still reaches the ledger (it was skipped): queued by the ledger. */
+    @Test
+    void aCashPaymentWithoutAnAccountStillGoesToTheLedger() {
+        Invoice inv = ipdInvoice("1000.00", "0", "0");
+
+        service.collectPayment(inv.getId(), new BigDecimal("400.00"), "Cash", null, "Desk", null, KEY);
+
+        verify(bankLedgerService).creditPaymentRequired(null, inv, new BigDecimal("400.00"), "Payment — 1001-IPD-1", "Cash");
     }
 }

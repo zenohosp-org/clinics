@@ -66,7 +66,7 @@ class PatientAdvanceServiceLedgerTest {
         assertEquals(KEY, saved.getClientRequestId());
         verify(bankLedgerService).requireAccount(accountId, hospital.getId());
         verify(bankLedgerService).creditAdvance(accountId, hospital.getId(), advanceId,
-                "1001-ADV-2026-27-00001", new BigDecimal("5000.00"));
+                "1001-ADV-2026-27-00001", new BigDecimal("5000.00"), "UPI");
     }
 
     @Test
@@ -78,23 +78,26 @@ class PatientAdvanceServiceLedgerTest {
                 new BigDecimal("5000.00"), "UPI", accountId, null, "Front desk", KEY));
 
         verify(patientAdvanceRepository, never()).save(any());
-        verify(bankLedgerService, never()).creditAdvance(any(), any(), any(), any(), any());
+        verify(bankLedgerService, never()).creditAdvance(any(), any(), any(), any(), any(), any());
     }
 
     @Test
     void aLedgerFailureFailsTheAdvance() {
         doThrow(new IllegalStateException("ledger down")).when(bankLedgerService)
-                .creditAdvance(any(), any(), any(), any(), any());
+                .creditAdvance(any(), any(), any(), any(), any(), any());
 
         assertThrows(IllegalStateException.class, () -> service.createAdmissionAdvance(admission.getId(),
                 new BigDecimal("5000.00"), "UPI", accountId, null, "Front desk", KEY));
     }
 
+    /** A cash advance names no account and still reaches the books (it wrote nothing): queued by the ledger. */
     @Test
-    void aCashAdvanceWritesNothingToTheLedger() {
+    void aCashAdvanceStillReachesTheLedger() {
         service.createAdmissionAdvance(admission.getId(), new BigDecimal("500.00"), "Cash", null, null, "Front desk", KEY);
 
         verify(patientAdvanceRepository).save(any(PatientAdvance.class));
-        verifyNoInteractions(bankLedgerService);
+        verify(bankLedgerService, never()).requireAccount(any(), any());
+        verify(bankLedgerService).creditAdvance(null, hospital.getId(), advanceId, "1001-ADV-2026-27-00001",
+                new BigDecimal("500.00"), "Cash");
     }
 }

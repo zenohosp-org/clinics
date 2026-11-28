@@ -69,8 +69,12 @@ public class OutboxService {
         return id;
     }
 
-    /** Delivers one row now if it is still PENDING; otherwise does nothing. */
-    @Transactional
+    /**
+     * Delivers one row now if it is still PENDING; otherwise does nothing. Called from {@code afterCommit}, when the
+     * business transaction is already committed: a REQUIRED transaction here would join that finished transaction
+     * and nothing it writes (the delivery, the SENT status) would ever commit. Hence a new transaction of its own.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void deliverNow(UUID id, String bearerToken) {
         List<OutboxRow> rows = jdbc.query("SELECT id, hospital_id, kind, aggregate_id, idempotency_key, payload, attempts "
                         + "FROM hms_outbox WHERE id = ? AND status = 'PENDING' FOR UPDATE SKIP LOCKED",

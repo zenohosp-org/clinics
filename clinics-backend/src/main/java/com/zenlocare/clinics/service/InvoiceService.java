@@ -80,8 +80,9 @@ public class InvoiceService {
         if (patient.getHospital() == null || !hospital.getId().equals(patient.getHospital().getId())) {
             throw new RuntimeException("Patient does not belong to this hospital");
         }
-        boolean paidIntoBank = InvoiceStatus.PAID.equals(request.getStatus()) && request.getBankAccountId() != null;
-        if (paidIntoBank) {
+        // Paid at creation: the money reaches the ledger, into the named account or, with none, the GSTIN's default.
+        boolean paidIntoBank = InvoiceStatus.PAID.equals(request.getStatus());
+        if (paidIntoBank && request.getBankAccountId() != null) {
             bankLedgerService.requireAccount(request.getBankAccountId(), hospital.getId());
         }
 
@@ -157,7 +158,7 @@ public class InvoiceService {
         if (paidIntoBank && saved.getTotal() != null && saved.getTotal().signum() > 0) {
             invoiceRepository.flush();
             bankLedgerService.creditPaymentRequired(request.getBankAccountId(), saved, saved.getTotal(),
-                    "Invoice payment — " + saved.getInvoiceNumber());
+                    "Invoice payment — " + saved.getInvoiceNumber(), request.getPaymentMethod());
         }
 
         return saved;
@@ -199,9 +200,9 @@ public class InvoiceService {
         // booked it a second time. Only an amount nothing has recorded may be credited — and the
         // check above leaves none.
         BigDecimal unrecorded = unrecordedAmount(saved);
-        if (bankAccountId != null && unrecorded.signum() > 0) {
+        if (unrecorded.signum() > 0) {
             bankLedgerService.creditPaymentRequired(bankAccountId, saved, unrecorded,
-                    "Invoice payment — " + saved.getInvoiceNumber());
+                    "Invoice payment — " + saved.getInvoiceNumber(), saved.getPaymentMethod());
         }
         return saved;
     }
@@ -278,10 +279,8 @@ public class InvoiceService {
             patientAdvanceService.markAdvancesApplied(invoice.getAdmission().getId(), invoice.getId(), advance);
         }
 
-        if (bankAccountId != null) {
-            bankLedgerService.creditPaymentRequired(bankAccountId, invoice, amount,
-                    "Payment — " + invoice.getInvoiceNumber());
-        }
+        bankLedgerService.creditPaymentRequired(bankAccountId, invoice, amount,
+                "Payment — " + invoice.getInvoiceNumber(), paymentMethod);
 
         return toDTO(invoiceRepository.save(invoice));
     }
@@ -643,10 +642,9 @@ public class InvoiceService {
         invoice.setUpdatedBy(actor);
         invoiceRepository.save(invoice);
 
-        if (!isCash) {
-            bankLedgerService.debitPayment(bankAccountId, invoice, amount,
-                    "Refund — " + invoice.getInvoiceNumber());
-        }
+        // A cash refund is money out too: it goes to the GSTIN's default (cash-preferring) account.
+        bankLedgerService.debitPayment(isCash ? null : bankAccountId, invoice, amount,
+                "Refund — " + invoice.getInvoiceNumber(), paymentMethod);
 
         return refundPayment;
     }
@@ -704,11 +702,9 @@ public class InvoiceService {
         invoice.setUpdatedBy(actor);
         invoiceRepository.save(invoice);
 
-        // Bank debit ledger entry (skip for Cash)
-        if (toBank) {
-            bankLedgerService.debitPayment(refundBankAccountId, invoice, amount,
-                    "Refund — " + invoice.getInvoiceNumber());
-        }
+        // Ledger debit: to the bank account, or for cash to the GSTIN's default (cash-preferring) account.
+        bankLedgerService.debitPayment(toBank ? refundBankAccountId : null, invoice, amount,
+                "Refund — " + invoice.getInvoiceNumber(), refundMode);
     }
 
     // ── Return the invoice linked to an admission ──────────────────────────────
@@ -886,10 +882,8 @@ public class InvoiceService {
             patientAdvanceService.markAdvancesApplied(invoice.getAdmission().getId(), invoice.getId(), advance);
         }
 
-        if (bankAccountId != null) {
-            bankLedgerService.creditPaymentRequired(bankAccountId, invoice, amount,
-                    "Payment — " + invoice.getInvoiceNumber());
-        }
+        bankLedgerService.creditPaymentRequired(bankAccountId, invoice, amount,
+                "Payment — " + invoice.getInvoiceNumber(), paymentMethod);
 
         Invoice saved = invoiceRepository.save(invoice);
 

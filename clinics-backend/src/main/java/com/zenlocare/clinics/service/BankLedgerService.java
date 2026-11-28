@@ -24,6 +24,11 @@ import java.util.UUID;
  *
  * <p>The entry's GSTIN is assigned by the database from the document it points at
  * ({@code related_entity_type} + {@code related_entity_id}); nothing here sets it.
+ *
+ * <p>Money recorded without an account (cash at the counter, a cash refund, an account left blank) is not
+ * skipped: it is queued in the same transaction and posted to the Finance account that takes that GSTIN's
+ * money ({@link com.zenlocare.clinics.outbox.LedgerPostingOutbox}). Every rupee on an invoice or advance
+ * reaches the books.
  */
 @Transactional(readOnly = true)
 @Service
@@ -35,6 +40,7 @@ public class BankLedgerService {
 
     private final BankAccountRepository bankAccountRepository;
     private final BankTransactionRepository bankTransactionRepository;
+    private final com.zenlocare.clinics.outbox.LedgerPostingOutbox ledgerPostingOutbox;
 
     /**
      * The account, when it is one of {@code hospitalId}'s. An unknown account and another hospital's
@@ -56,14 +62,16 @@ public class BankLedgerService {
      * and log a failure here.
      */
     @Transactional
-    public void creditPaymentRequired(UUID bankAccountId, Invoice invoice, BigDecimal amount, String description) {
-        writeInvoiceRow("CREDIT", bankAccountId, invoice, amount, description);
+    public void creditPaymentRequired(UUID bankAccountId, Invoice invoice, BigDecimal amount, String description,
+                                      String paymentMode) {
+        writeInvoiceRow("CREDIT", bankAccountId, invoice, amount, description, paymentMode);
     }
 
     /** Money paid back on an invoice (a refund); joins the caller's transaction. */
     @Transactional
-    public void debitPayment(UUID bankAccountId, Invoice invoice, BigDecimal amount, String description) {
-        writeInvoiceRow("DEBIT", bankAccountId, invoice, amount, description);
+    public void debitPayment(UUID bankAccountId, Invoice invoice, BigDecimal amount, String description,
+                             String paymentMode) {
+        writeInvoiceRow("DEBIT", bankAccountId, invoice, amount, description, paymentMode);
     }
 
     /**
@@ -73,7 +81,13 @@ public class BankLedgerService {
      */
     @Transactional
     public void creditAdvance(UUID bankAccountId, UUID hospitalId, UUID advanceId, String receiptNumber,
-                              BigDecimal amount) {
+                              BigDecimal amount, String paymentMode) {
+        if (bankAccountId == null) {
+            ledgerPostingOutbox.enqueue(new com.zenlocare.clinics.outbox.LedgerPostingOutbox.Movement(
+                    hospitalId, PATIENT_ADVANCE, advanceId, receiptNumber, "CREDIT", amount,
+                    "Advance — " + receiptNumber, paymentMode, LocalDateTime.now()));
+            return;
+        }
         requireAccount(bankAccountId, hospitalId);
         bankTransactionRepository.save(BankTransaction.builder()
                 .hospitalId(hospitalId)
@@ -90,8 +104,14 @@ public class BankLedgerService {
 
     /** Shared invoice row write; runs in whichever transaction the public entry point opened. */
     private void writeInvoiceRow(String type, UUID bankAccountId, Invoice invoice, BigDecimal amount,
-                                 String description) {
+                                 String description, String paymentMode) {
         UUID hospitalId = hospitalIdOf(invoice);
+        if (bankAccountId == null) {
+            ledgerPostingOutbox.enqueue(new com.zenlocare.clinics.outbox.LedgerPostingOutbox.Movement(
+                    hospitalId, INVOICE, invoice.getId(), invoice.getInvoiceNumber(), type, amount, description,
+                    paymentMode, LocalDateTime.now()));
+            return;
+        }
         requireAccount(bankAccountId, hospitalId);
         bankTransactionRepository.save(BankTransaction.builder()
                 .hospitalId(hospitalId)

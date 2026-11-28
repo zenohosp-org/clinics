@@ -125,7 +125,7 @@ class ClaimSprint2bVerificationIT {
         // ────────────────────────────────────────────────────────────────────
         banner("§6.1 PHASE A: force bank-ledger write to FAIL during SETTLE → whole settlement must roll back");
         doThrow(new RuntimeException("forced bank-ledger failure (verify)"))
-                .when(bankLedger).creditPaymentRequired(any(), any(), any(), any());
+                .when(bankLedger).creditPaymentRequired(any(), any(), any(), any(), any());
 
         int httpA = mvc.perform(post("/api/finance/claims/" + claimId + "/transition")
                         .header("Authorization", bearer).param("hospitalId", hospitalId.toString())
@@ -133,7 +133,7 @@ class ClaimSprint2bVerificationIT {
                 .andReturn().getResponse().getStatus();
 
         // The atomic credit path was actually reached (we didn't roll back for some other reason).
-        verify(bankLedger, atLeastOnce()).creditPaymentRequired(any(), any(), any(), any());
+        verify(bankLedger, atLeastOnce()).creditPaymentRequired(any(), any(), any(), any(), any());
 
         InvoiceClaim claimAfterA = claimRepo.findById(claimId).orElseThrow();
         Invoice invAfterA = invoiceRepo.findById(invoice.getId()).orElseThrow();
@@ -216,7 +216,7 @@ class ClaimSprint2bVerificationIT {
         assertThat(nz(netMovement)).isEqualByComparingTo("8000.00");
         assertThat(anySwallowLog).isFalse();
         // The atomic settlement used the REQUIRED credit path, never the REQUIRES_NEW one.
-        verify(bankLedger, times(1)).creditPaymentRequired(any(), any(), any(), any());
+        verify(bankLedger, times(1)).creditPaymentRequired(any(), any(), any(), any(), any());
 
         banner("§6.1 COMPLETE — settlement + bank credit are atomic; failure rolls both back");
     }
