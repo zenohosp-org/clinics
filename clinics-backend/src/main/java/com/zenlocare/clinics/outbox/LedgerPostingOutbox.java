@@ -72,7 +72,7 @@ public class LedgerPostingOutbox implements OutboxDispatcher {
                 m.hospitalId(), m.hospitalId(), m.relatedEntityType(), m.relatedEntityId(),
                 m.transactionDate().toLocalDate(), m.paymentMode());
         if (account == null) {
-            throw new IllegalStateException("No default account in Finance can take this money (" + m.referenceNo()
+            throw new DeliveryFailures.AwaitingSetup("No default account in Finance can take this money (" + m.referenceNo()
                     + "). Mark one of that GSTIN's accounts, or an account shared by all GSTINs, as default under "
                     + "Finance > Bank Accounts; the posting will then go through on its own.");
         }

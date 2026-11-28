@@ -120,7 +120,9 @@ public class OutboxService {
             jdbc.update("UPDATE hms_outbox SET status = 'SENT', attempts = attempts + 1, sent_at = now(), "
                     + "last_error = NULL WHERE id = ?", row.id());
         } catch (RuntimeException e) {
-            boolean last = row.attempts() + 1 >= MAX_ATTEMPTS;
+            // The peer unreachable or briefly refusing, or the hospital's setup not finished, never parks a row:
+            // it goes through on its own once the cause passes (DeliveryFailures). Only a refusal is parked.
+            boolean last = !DeliveryFailures.retryForever(e) && row.attempts() + 1 >= MAX_ATTEMPTS;
             fail(row, e.getMessage(), last);
             log.warn("Outbox {} {} attempt {} failed{}: {}", row.kind(), row.id(), row.attempts() + 1,
                     last ? " (parked as FAILED)" : "", e.getMessage());
