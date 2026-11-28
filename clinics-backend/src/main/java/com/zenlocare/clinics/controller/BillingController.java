@@ -109,8 +109,14 @@ public class BillingController {
         } catch (RuntimeException e) {
             // A GST refusal from the database carries the reason the user must see (422 via the handler).
             if (com.zenlocare.clinics.service.GstBillingGuard.gstNotConfigured(e) != null) throw e;
-            log.error("finalizeIPDInvoice failed for invoiceId={}", id, e);
-            return ResponseEntity.badRequest().build();
+            // A business refusal reaches the user with its reason (the modal shows response.data.message);
+            // anything else is a real failure: the global handler logs it with an error id and answers 500.
+            if (com.zenlocare.clinics.exception.GlobalExceptionHandler.isUserFacing(e)) {
+                log.warn("finalizeIPDInvoice refused for invoiceId={}: {}", id, e.getMessage());
+                throw new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.BAD_REQUEST, e.getMessage());
+            }
+            throw e;
         }
     }
 
@@ -191,7 +197,11 @@ public class BillingController {
         } catch (RuntimeException e) {
             if (com.zenlocare.clinics.service.GstBillingGuard.gstNotConfigured(e) != null) throw e;
             if (e instanceof com.zenlocare.clinics.exception.ConflictException) throw e;
-            log.error("collectPayment failed for invoiceId={}", id, e);
+            if (com.zenlocare.clinics.exception.GlobalExceptionHandler.isUserFacing(e)) {
+                log.warn("collectPayment refused for invoiceId={}: {}", id, e.getMessage());
+            } else {
+                log.error("collectPayment failed for invoiceId={}", id, e);
+            }
             String message = com.zenlocare.clinics.exception.GlobalExceptionHandler.isUserFacing(e)
                     ? e.getMessage()
                     : "Could not collect the payment. Please try again.";
@@ -226,7 +236,11 @@ public class BillingController {
         } catch (RuntimeException e) {
             if (com.zenlocare.clinics.service.GstBillingGuard.gstNotConfigured(e) != null) throw e;
             if (e instanceof com.zenlocare.clinics.exception.ConflictException) throw e;
-            log.error("collectAndSave failed for invoiceId={}", id, e);
+            if (com.zenlocare.clinics.exception.GlobalExceptionHandler.isUserFacing(e)) {
+                log.warn("collectAndSave refused for invoiceId={}: {}", id, e.getMessage());
+            } else {
+                log.error("collectAndSave failed for invoiceId={}", id, e);
+            }
             String message = com.zenlocare.clinics.exception.GlobalExceptionHandler.isUserFacing(e)
                     ? e.getMessage()
                     : "Could not collect the payment. Please try again.";

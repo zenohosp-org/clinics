@@ -76,6 +76,13 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> handleGeneric(Exception ex) {
+        // A request the framework cannot serve (missing/invalid parameter, unreadable body, unknown route,
+        // wrong method) is the caller's mistake: answer its 4xx, never 500.
+        org.springframework.http.HttpStatusCode clientError = ClientErrors.statusOf(ex);
+        if (clientError != null) {
+            log.warn("Rejected request ({}): {}", clientError.value(), ex.getMessage());
+            return buildResponse(org.springframework.http.HttpStatus.valueOf(clientError.value()), ClientErrors.messageOf(ex));
+        }
         String gst = com.zenlocare.clinics.service.GstBillingGuard.gstNotConfigured(ex);
         if (gst != null) {
             return buildResponse(HttpStatus.UNPROCESSABLE_ENTITY, gst);

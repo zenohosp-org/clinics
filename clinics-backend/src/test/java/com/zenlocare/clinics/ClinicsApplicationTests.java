@@ -51,4 +51,13 @@ class ClinicsApplicationTests {
 	@Test
 	void contextLoads() {
 	}
+
+	@org.springframework.beans.factory.annotation.Autowired
+	com.zenlocare.clinics.exception.SchemaDriftCheck schemaDriftCheck;
+
+	/** Every entity's table and columns exist in the schema this test built (SchemaDriftCheck does the same on the live DB). */
+	@Test
+	void everyEntityMatchesTheDatabase() {
+		org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of(), schemaDriftCheck.problems());
+	}
 }
