@@ -36,7 +36,8 @@ public class OutboxService {
     public static final int MAX_ATTEMPTS = 8;
 
     private final JdbcTemplate jdbc;
-    private final List<OutboxDispatcher> dispatchers;
+    /** Lazy: dispatchers call back into this service (enqueue), so eager injection would be a cycle. */
+    private final org.springframework.beans.factory.ObjectProvider<OutboxDispatcher> dispatchers;
 
     /** One row = one call to make. {@code kind} picks the {@link OutboxDispatcher}. */
     public record OutboxRow(UUID id, UUID hospitalId, String kind, UUID aggregateId, String idempotencyKey,
@@ -104,7 +105,7 @@ public class OutboxService {
     }
 
     private void deliver(OutboxRow row, String bearerToken) {
-        OutboxDispatcher dispatcher = dispatchers.stream().filter(d -> d.kind().equals(row.kind())).findFirst()
+        OutboxDispatcher dispatcher = dispatchers.orderedStream().filter(d -> d.kind().equals(row.kind())).findFirst()
                 .orElse(null);
         if (dispatcher == null) {
             fail(row, "no dispatcher for kind " + row.kind(), true);
