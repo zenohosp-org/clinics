@@ -114,6 +114,9 @@ public class DrugController {
         return ResponseEntity.ok(rows);
     }
 
+    /** Same minimum as Pharmacy's catalogue search; shorter queries match thousands of brands. */
+    static final int CATALOG_MIN_QUERY_LENGTH = 4;
+
     /**
      * Appends suggestions from the all-India medicines reference catalog
      * ({@code pharmacy_medicine_catalog}, ~223k brands, hospital-agnostic)
@@ -128,7 +131,9 @@ public class DrugController {
      */
     private void appendCatalogFallback(List<DrugDto> rows, String q) {
         String query = q == null ? "" : q.trim().toLowerCase();
-        if (query.length() < 2) {
+        // Pharmacy's pharmacy_catalog_search (Pharmacy V23) is the one catalogue search: 4+ characters,
+        // names starting with the query first, then near spellings; it reads index pages only.
+        if (query.length() < CATALOG_MIN_QUERY_LENGTH) {
             return;
         }
         java.util.Set<String> seen = new java.util.HashSet<>();
@@ -138,19 +143,9 @@ public class DrugController {
             }
         }
         try {
-            List<DrugDto> catalog = jdbc.query("""
-                SELECT name, therapeutic_class, habit_forming
-                  FROM pharmacy_medicine_catalog
-                 WHERE name ILIKE ('%' || ? || '%') OR name % ?
-                 ORDER BY (name ILIKE (? || '%')) DESC, similarity(name, ?) DESC, name
-                 LIMIT 10
-                """,
-                    ps -> {
-                        ps.setString(1, query);
-                        ps.setString(2, query);
-                        ps.setString(3, query);
-                        ps.setString(4, query);
-                    },
+            List<DrugDto> catalog = jdbc.query(
+                    "SELECT name, therapeutic_class, habit_forming FROM pharmacy_catalog_search(?, 10)",
+                    ps -> ps.setString(1, query),
                     (rs, i) -> {
                         DrugDto d = new DrugDto();
                         d.setId(null);                          // not a master item
@@ -166,7 +161,7 @@ public class DrugController {
                 }
             }
         } catch (Exception e) {
-            // Catalog absent / pg_trgm missing — master-only results are fine.
+            // Catalogue or its search function absent (e.g. a fresh dev database): master-only results are fine.
         }
     }
 
