@@ -13,12 +13,12 @@ const FEATURE_META = {
     },
     RADIOLOGY: {
         label: "Radiology",
-        description: "Show the imaging queue and radiology reports module.",
+        description: "Show the imaging queue and radiology reports, here and in the Labs app.",
         icon: ScanLine,
     },
     HEALTH_CHECKUPS: {
         label: "Health checkups",
-        description: "Show packaged health-checkup bookings in the sidebar.",
+        description: "Show packaged health-checkup bookings, and checkup packages in the Labs app.",
         icon: HeartPulse,
     },
     IPD: {
