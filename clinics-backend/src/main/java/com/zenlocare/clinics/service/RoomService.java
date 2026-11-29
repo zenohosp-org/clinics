@@ -30,7 +30,6 @@ public class RoomService {
     private final HospitalRepository hospitalRepository;
     private final PatientRepository patientRepository;
     private final RoomLogRepository roomLogRepository;
-    private final DepartmentRepository departmentRepository;
     private final AdmissionRepository admissionRepository;
     private final BedRepository bedRepository;
     private final RoomTypeConfigRepository roomTypeConfigRepository;
@@ -194,9 +193,6 @@ public class RoomService {
                 counter += 100;
                 tempRoomNumber = request.getRoomPrefix() + "-" + String.format("%02d", counter);
             }
-
-            Department dept = request.getDepartmentId() != null
-                    ? departmentRepository.findById(request.getDepartmentId()).orElse(null) : null;
 
             Room room = Room.builder()
                     .hospital(hospital)

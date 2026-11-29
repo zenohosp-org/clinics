@@ -50,6 +50,7 @@ const ADMIN_LINKS = [
 const SETTINGS_LINKS = [
     { label: "General Settings", to: "/settings/general", icon: Settings },
     { label: "Infrastructure", to: "/settings/infrastructure", icon: Building2 },
+    { label: "Hospital Departments", to: "/settings/hospital-departments", icon: Building2 },
     { label: "Patient Services", to: "/settings/patient-services", icon: ConciergeBell },
     { label: "GST Rates", to: "/settings/gst-rates", icon: Percent },
     { label: "Packages", to: "/checkups/packages", icon: ClipboardList },
@@ -74,7 +75,7 @@ const BMW_LINKS = [
 ];
 const HR_LINKS = [
     { label: "Staff Directory", to: "/staffs/directory", icon: UserSquare2 },
-    { label: "Departments", to: "/staffs/departments", icon: Building2 },
+    { label: "Employee Departments", to: "/staffs/departments", icon: Building2 },
     { label: "Designations", to: "/staffs/designations", icon: Award },
 ];
 const BILLING_LINKS = [

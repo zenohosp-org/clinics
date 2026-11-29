@@ -240,7 +240,7 @@ public class DataSeeder implements CommandLineRunner {
             jdbcTemplate.execute(dropFkSql);
             log.info("✅ Dropped old foreign key constraints from hospital_services.department_id");
             
-            jdbcTemplate.execute("ALTER TABLE hospital_services ADD CONSTRAINT fk_hospital_services_department_id FOREIGN KEY (department_id) REFERENCES departments (id)");
+            jdbcTemplate.execute("ALTER TABLE hospital_services ADD CONSTRAINT fk_hospital_services_department_id FOREIGN KEY (department_id) REFERENCES hospital_departments (id)");
             log.info("✅ Added new foreign key constraint fk_hospital_services_department_id");
         } catch (Exception e) {
             log.warn("Could not replace foreign key constraint on hospital_services: " + e.getMessage());
@@ -278,7 +278,7 @@ public class DataSeeder implements CommandLineRunner {
     }
 
     /**
-     * Every hospital gets a system-default "Labs" department (code=LABS) so
+     * Every hospital gets a system-default "Labs" hospital department (code=LABS, Settings → Hospital Departments) so
      * the lab-order picker on IPD / Consultation can populate from
      * department-scoped HospitalServices without the operator having to
      * create the department manually first. Idempotent — runs are no-ops
@@ -289,11 +289,11 @@ public class DataSeeder implements CommandLineRunner {
         try {
             for (Hospital hospital : hospitalRepository.findAll()) {
                 Integer existing = jdbcTemplate.queryForObject(
-                        "SELECT COUNT(*) FROM public.departments WHERE hospital_id = ? AND code = 'LABS'",
+                        "SELECT COUNT(*) FROM public.hospital_departments WHERE hospital_id = ? AND code = 'LABS'",
                         Integer.class, hospital.getId());
                 if (existing != null && existing > 0) continue;
                 jdbcTemplate.update("""
-                    INSERT INTO public.departments (id, hospital_id, name, type, code, description, is_active, created_at)
+                    INSERT INTO public.hospital_departments (id, hospital_id, name, type, code, description, is_active, created_at)
                     VALUES (gen_random_uuid(), ?, 'Labs', 'CLINICAL', 'LABS',
                             'Lab investigations catalogue — services here populate the pathology order picker.',
                             true, now())
@@ -315,11 +315,11 @@ public class DataSeeder implements CommandLineRunner {
         try {
             for (Hospital hospital : hospitalRepository.findAll()) {
                 Integer existing = jdbcTemplate.queryForObject(
-                        "SELECT COUNT(*) FROM public.departments WHERE hospital_id = ? AND code = 'RADIOLOGY'",
+                        "SELECT COUNT(*) FROM public.hospital_departments WHERE hospital_id = ? AND code = 'RADIOLOGY'",
                         Integer.class, hospital.getId());
                 if (existing != null && existing > 0) continue;
                 jdbcTemplate.update("""
-                    INSERT INTO public.departments (id, hospital_id, name, type, code, description, is_active, created_at)
+                    INSERT INTO public.hospital_departments (id, hospital_id, name, type, code, description, is_active, created_at)
                     VALUES (gen_random_uuid(), ?, 'Radiology', 'CLINICAL', 'RADIOLOGY',
                             'Radiology investigations catalogue — services here populate the radiology order picker.',
                             true, now())

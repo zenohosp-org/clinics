@@ -693,6 +693,27 @@ const departmentApi = {
   }
 };
 
+// Hospital (clinical) departments: what a patient is admitted under and a priced service belongs to
+// (Settings → Hospital Departments). departmentApi above is the employee (HR) list.
+const hospitalDepartmentApi = {
+  list: async (hospitalId, activeOnly = false) => {
+    const { data } = await api.get("/hospital-departments", { params: { hospitalId, activeOnly } });
+    return data;
+  },
+  create: async (payload) => {
+    const { data } = await api.post("/hospital-departments", payload);
+    return data;
+  },
+  update: async (id, payload) => {
+    const { data } = await api.put(`/hospital-departments/${id}`, payload);
+    return data;
+  },
+  toggle: async (id) => {
+    const { data } = await api.patch(`/hospital-departments/${id}/toggle`);
+    return data;
+  }
+};
+
 const designationApi = {
   list: async (hospitalId, activeOnly = false, departmentId = null) => {
     const params = { hospitalId, activeOnly };
@@ -1431,6 +1452,7 @@ export {
   bankApi,
   stdin_default as default,
   departmentApi,
+  hospitalDepartmentApi,
   designationApi,
   directoryApi,
   directoryLogout,

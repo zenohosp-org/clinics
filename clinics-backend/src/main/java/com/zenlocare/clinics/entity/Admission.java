@@ -62,9 +62,10 @@ public class Admission {
     @Column(name = "admitting_doctor_name_snapshot", length = 255)
     private String admittingDoctorNameSnapshot;
 
+    /** The hospital department the patient is admitted under (Settings → Hospital Departments), not an HR one. */
     @ManyToOne(fetch = FetchType.EAGER)
     @JoinColumn(name = "department_id")
-    private Department department;
+    private HospitalDepartment department;
 
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "source_appointment_id")

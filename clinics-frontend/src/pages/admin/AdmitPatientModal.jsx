@@ -7,7 +7,7 @@ import { sanitizePhone, sanitizeName } from "@/utils/validators";
 import { BedSelectionModal } from "./BedSelectionModal";
 import {
     admissionApi,
-    departmentApi,
+    hospitalDepartmentApi,
     doctorsApi,
     patientApi,
     bedApi,
@@ -104,7 +104,7 @@ export default function AdmitPatientModal({ onClose, onAdmitted, prefill }) {
     useEffect(() => {
         if (!user?.hospitalId) return;
         Promise.all([
-            departmentApi.list(user.hospitalId, true),
+            hospitalDepartmentApi.list(user.hospitalId, true),
             doctorsApi.list(user.hospitalId),
             admissionApi.list(user.hospitalId, false),
         ]).then(([depts, docs, activeAdmissions]) => {
@@ -363,7 +363,9 @@ export default function AdmitPatientModal({ onClose, onAdmitted, prefill }) {
                                     setForm({ ...form, departmentId: v, admittingDoctorId: "" })
                                 }
                                 options={departments.map((d) => ({ value: d.id, label: d.name }))}
-                                placeholder="Select department…"
+                                placeholder={departments.length
+                                    ? "Select department…"
+                                    : "No hospital departments — add them in Settings → Hospital Departments"}
                             />
                         </FormGroup>
                         <FormGroup label="Admitting doctor">

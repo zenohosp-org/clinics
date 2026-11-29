@@ -455,7 +455,7 @@ export default function StaffFormModal({ onClose, onSaved, editStaff }) {
                         label="Department"
                         hint={
                             departments.length === 0
-                                ? "No active departments — add them in HR & Staff → Departments"
+                                ? "No active employee departments — add them in HR & Staff → Employee Departments"
                                 : undefined
                         }
                     >

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { useNotification } from "@/context/NotificationContext";
-import { departmentApi } from "@/utils/api";
+import { departmentApi, hospitalDepartmentApi } from "@/utils/api";
 import {
     Building2,
     Plus,
@@ -81,17 +81,44 @@ const PRESETS = {
     ],
 };
 
+// Two lists that look alike but answer different questions:
+//  employee: the team a staff member works in (HR & Staff → Employee Departments; the People app edits it too);
+//  hospital: what a patient is admitted under and a priced service belongs to (Settings → Hospital Departments).
+const HOSPITAL_TYPES = ["CLINICAL", "DIAGNOSTIC", "SUPPORT", "ANCILLARY", "OTHER"];
+const KINDS = {
+    employee: {
+        api: departmentApi,
+        title: "Employee Departments",
+        subtitle: "Manage employee departments and teams",
+        types: DEPT_TYPES,
+        presets: PRESETS,
+        empty: "No employee departments yet. Add from presets below or create custom.",
+    },
+    hospital: {
+        api: hospitalDepartmentApi,
+        title: "Hospital Departments",
+        subtitle: "Departments patients are admitted under and services belong to",
+        types: HOSPITAL_TYPES,
+        presets: {
+            CLINICAL: [...PRESETS.CLINICAL, { name: "Critical Care (ICU)" }, { name: "Neonatology (NICU)" }],
+            DIAGNOSTIC: [{ name: "Blood Bank" }],
+            SUPPORT: [{ name: "Physiotherapy" }, { name: "Dialysis" }],
+            ANCILLARY: [{ name: "Dietary & Nutrition" }],
+        },
+        empty: "No hospital departments yet. Add from presets below or create custom.",
+    },
+};
+
 const emptyForm = { name: "", type: "CLINICAL", description: "" };
 
 const titleCase = (s) => s.charAt(0) + s.slice(1).toLowerCase();
 
 /**
- * Departments — hospital taxonomy: types (Clinical / Support /
- * Administrative), pill-tab navigation, preset quick-adds, inline
- * create+edit modal. Data layer, RBAC, toggle / create / update
- * APIs preserved.
+ * Departments: employee (HR) or hospital (clinical), chosen by {@code kind}. Type tabs, preset quick-adds,
+ * inline create+edit modal. Mount with a key per kind so switching lists starts fresh.
  */
-export default function Departments() {
+export default function Departments({ kind = "employee" }) {
+    const cfg = KINDS[kind] || KINDS.employee;
     const { user } = useAuth();
     const { notify } = useNotification();
     const [departments, setDepartments] = useState([]);
@@ -106,7 +133,7 @@ export default function Departments() {
         if (!user?.hospitalId) return;
         try {
             setLoading(true);
-            setDepartments(await departmentApi.list(user.hospitalId));
+            setDepartments(await cfg.api.list(user.hospitalId));
         } finally {
             setLoading(false);
         }
@@ -115,7 +142,7 @@ export default function Departments() {
     useEffect(() => {
         load();
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [user?.hospitalId]);
+    }, [user?.hospitalId, kind]);
 
     const openCreate = (preset = null) => {
         setEditing(null);
@@ -142,10 +169,10 @@ export default function Departments() {
         setSaving(true);
         try {
             if (editing) {
-                await departmentApi.update(editing.id, { ...form, hospitalId: user.hospitalId });
+                await cfg.api.update(editing.id, { ...form, hospitalId: user.hospitalId });
                 notify("Department updated", "success");
             } else {
-                await departmentApi.create({ ...form, hospitalId: user.hospitalId });
+                await cfg.api.create({ ...form, hospitalId: user.hospitalId });
                 notify("Department created", "success");
             }
             setShowModal(false);
@@ -159,24 +186,24 @@ export default function Departments() {
 
     const toggle = async (dept) => {
         try {
-            await departmentApi.toggle(dept.id);
+            await cfg.api.toggle(dept.id);
             load();
         } catch {
             notify("Failed to update", "error");
         }
     };
 
-    const grouped = DEPT_TYPES.reduce((acc, t) => {
+    const grouped = cfg.types.reduce((acc, t) => {
         acc[t] = departments.filter((d) => d.type === t);
         return acc;
     }, {});
 
     const existing = new Set(departments.map((d) => d.name));
     const rows = activeTab === "ALL" ? departments : (grouped[activeTab] || []);
-    const presetsForTab = activeTab === "ALL" ? [] : (PRESETS[activeTab] || []).filter(
+    const presetsForTab = activeTab === "ALL" ? [] : (cfg.presets[activeTab] || []).filter(
         (p) => !existing.has(p.name)
     );
-    const allPresetsAdded = activeTab === "ALL" ? true : (PRESETS[activeTab] || []).every((p) =>
+    const allPresetsAdded = activeTab === "ALL" ? true : (cfg.presets[activeTab] || []).every((p) =>
         existing.has(p.name)
     );
 
@@ -185,7 +212,11 @@ export default function Departments() {
             header: "Department",
             width: "44%",
             render: (d) => (
-                <span className="font-semibold text-gray-900 text-14">{d.name}</span>
+                <span className="inline-flex items-center gap-2">
+                    <span className="font-semibold text-gray-900 text-14">{d.name}</span>
+                    {/* Labs / Radiology: system departments, found by code, so they can be renamed safely */}
+                    {d.code && <Badge tone="neutral" soft>System</Badge>}
+                </span>
             ),
         },
         {
@@ -240,8 +271,8 @@ export default function Departments() {
     return (
         <div className="zu-page">
             <PageHeader
-                title="Departments"
-                subtitle="Manage hospital departments and wings"
+                title={cfg.title}
+                subtitle={cfg.subtitle}
                 actions={
                     <Button variant="primary" onClick={() => openCreate()}>
                         <Plus size={14} strokeWidth={2.4} /> Add department
@@ -256,7 +287,7 @@ export default function Departments() {
                     onChange={setActiveTab}
                     tabs={[
                         { id: "ALL", label: "All", count: departments.length },
-                        ...DEPT_TYPES.map((t) => ({
+                        ...cfg.types.map((t) => ({
                             id: t,
                             label: titleCase(t),
                             count: grouped[t]?.length ?? 0,
@@ -278,7 +309,7 @@ export default function Departments() {
                         columns={columns}
                         data={rows}
                         loading={loading}
-                        emptyMessage="No departments yet. Add from presets below or create custom."
+                        emptyMessage={cfg.empty}
                     />
 
                     {activeTab !== "ALL" && (
@@ -348,7 +379,7 @@ export default function Departments() {
                             required
                             value={form.type}
                             onChange={(v) => setForm({ ...form, type: v })}
-                            options={DEPT_TYPES.map((t) => ({
+                            options={cfg.types.map((t) => ({
                                 value: t,
                                 label: titleCase(t),
                             }))}

@@ -80,6 +80,7 @@ const router = createBrowserRouter(
         <Route path="settings/infrastructure" element={<ProtectedRoute allowedRoles={["super_admin", "hospital_admin"]}><Settings /></ProtectedRoute>} />
         <Route path="settings/patient-services" element={<ProtectedRoute allowedRoles={["super_admin", "hospital_admin"]}><PatientServices /></ProtectedRoute>} />
         <Route path="settings/gst-rates" element={<ProtectedRoute allowedRoles={["super_admin", "hospital_admin"]}><GstRates /></ProtectedRoute>} />
+        <Route path="settings/hospital-departments" element={<ProtectedRoute allowedRoles={["super_admin", "hospital_admin"]}><Departments key="hospital" kind="hospital" /></ProtectedRoute>} />
         <Route path="ipd/infrastructure" element={<Navigate to="/settings/infrastructure" replace />} />
         
         {/* Ambulance */}
@@ -143,7 +144,7 @@ const router = createBrowserRouter(
         {/* Staffs / HR */}
         <Route path="staffs" element={<Navigate to="/staffs/directory" replace />} />
         <Route path="staffs/directory" element={<ProtectedRoute allowedRoles={["super_admin", "hospital_admin"]}><StaffsList /></ProtectedRoute>} />
-        <Route path="staffs/departments" element={<ProtectedRoute allowedRoles={["super_admin", "hospital_admin"]}><Departments /></ProtectedRoute>} />
+        <Route path="staffs/departments" element={<ProtectedRoute allowedRoles={["super_admin", "hospital_admin"]}><Departments key="employee" kind="employee" /></ProtectedRoute>} />
         <Route path="staffs/designations" element={<ProtectedRoute allowedRoles={["super_admin", "hospital_admin"]}><Designations /></ProtectedRoute>} />
         
         {/* Admissions */}

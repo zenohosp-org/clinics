@@ -1,9 +1,7 @@
 package com.zenlocare.clinics.service;
 
-import com.zenlocare.clinics.entity.Department;
 import com.zenlocare.clinics.entity.HospitalService;
 import com.zenlocare.clinics.exception.BadRequestException;
-import com.zenlocare.clinics.repository.DepartmentRepository;
 import com.zenlocare.clinics.repository.HospitalServiceRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -17,7 +15,7 @@ import java.util.UUID;
 public class HospitalServiceService {
 
     private final HospitalServiceRepository repository;
-    private final DepartmentRepository departmentRepository;
+    private final HospitalDepartmentService hospitalDepartmentService;
 
     public List<HospitalService> getServicesByHospital(UUID hospitalId) {
         return repository.findByHospitalId(hospitalId);
@@ -47,20 +45,15 @@ public class HospitalServiceService {
     }
 
     /**
-     * A service must be tied to a department that exists and belongs to the
-     * same hospital. The department_id column is a bare NOT NULL UUID with no
-     * FK, so without this check a missing value 500s at the DB and a foreign /
-     * cross-tenant UUID would be silently accepted.
+     * A service belongs to a hospital department (Settings → Hospital Departments) of the same hospital. The
+     * column is NOT NULL and references hospital_departments (HMS V16); this turns a missing or foreign id into
+     * a clear 400 instead of a database error.
      */
     private void validateDepartment(UUID hospitalId, UUID departmentId) {
         if (departmentId == null) {
             throw new BadRequestException("Department is required");
         }
-        Department dept = departmentRepository.findById(departmentId)
-                .orElseThrow(() -> new BadRequestException("Department does not belong to this hospital"));
-        if (dept.getHospital() == null || !dept.getHospital().getId().equals(hospitalId)) {
-            throw new BadRequestException("Department does not belong to this hospital");
-        }
+        hospitalDepartmentService.require(hospitalId, departmentId);
     }
 
     @Transactional

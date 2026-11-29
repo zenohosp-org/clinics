@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { useNotification } from "@/context/NotificationContext";
-import { hospitalServiceApi, departmentApi } from "@/utils/api";
+import { hospitalServiceApi, hospitalDepartmentApi } from "@/utils/api";
 import {
     Alert,
     Badge,
@@ -57,7 +57,7 @@ function Services() {
         try {
             const [svcData, deptData] = await Promise.all([
                 hospitalServiceApi.list(user.hospitalId),
-                departmentApi.list(user.hospitalId),
+                hospitalDepartmentApi.list(user.hospitalId),
             ]);
             setServices(svcData);
             setDepartments(deptData);

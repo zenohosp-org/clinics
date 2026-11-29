@@ -33,7 +33,7 @@ public class AdmissionService {
     private final RoomRepository roomRepository;
     private final BedRepository bedRepository;
     private final DoctorRepository doctorRepository;
-    private final DepartmentRepository departmentRepository;
+    private final HospitalDepartmentService hospitalDepartmentService;
     private final AppointmentRepository appointmentRepository;
     private final RoomLogRepository roomLogRepository;
     private final UserRepository userRepository;
@@ -119,11 +119,8 @@ public class AdmissionService {
         if (doctor != null && doctor.getHospital() != null) {
             assertSameHospital(req.getHospitalId(), doctor.getHospital().getId(), "Doctor");
         }
-        Department dept = req.getDepartmentId() != null
-                ? departmentRepository.findById(req.getDepartmentId()).orElse(null) : null;
-        if (dept != null && dept.getHospital() != null) {
-            assertSameHospital(req.getHospitalId(), dept.getHospital().getId(), "Department");
-        }
+        HospitalDepartment dept = req.getDepartmentId() != null
+                ? hospitalDepartmentService.require(req.getHospitalId(), req.getDepartmentId()) : null;
         Appointment sourceAppt = req.getSourceAppointmentId() != null
                 ? appointmentRepository.findById(req.getSourceAppointmentId()).orElse(null) : null;
         if (sourceAppt != null) {

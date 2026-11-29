@@ -1,5 +1,7 @@
 package com.zenlocare.clinics.service;
 
+import com.zenlocare.clinics.exception.ConflictException;
+import com.zenlocare.clinics.exception.ResourceNotFoundException;
 import com.zenlocare.clinics.dto.DepartmentDTO;
 import com.zenlocare.clinics.dto.DepartmentRequest;
 import com.zenlocare.clinics.entity.Department;
@@ -16,6 +18,7 @@ import java.util.stream.Collectors;
 @Transactional(readOnly = true)
 @Service
 @RequiredArgsConstructor
+/** Employee (HR) departments: HR & Staff → Employee Departments. Hospital departments are {@link HospitalDepartmentService}. */
 public class DepartmentService {
 
     private final DepartmentRepository departmentRepository;
@@ -34,9 +37,9 @@ public class DepartmentService {
     @Transactional
     public DepartmentDTO create(DepartmentRequest req) {
         Hospital hospital = hospitalRepository.findById(req.getHospitalId())
-                .orElseThrow(() -> new RuntimeException("Hospital not found"));
+                .orElseThrow(() -> new ResourceNotFoundException("Hospital not found"));
         if (departmentRepository.findByHospitalIdAndName(req.getHospitalId(), req.getName()).isPresent()) {
-            throw new RuntimeException("Department already exists: " + req.getName());
+            throw new ConflictException("Department already exists: " + req.getName());
         }
         Department dept = Department.builder()
                 .hospital(hospital)
@@ -51,7 +54,7 @@ public class DepartmentService {
     @Transactional
     public DepartmentDTO toggle(UUID id) {
         Department dept = departmentRepository.findById(id)
-                .orElseThrow(() -> new RuntimeException("Department not found"));
+                .orElseThrow(() -> new ResourceNotFoundException("Department not found"));
         dept.setIsActive(!dept.getIsActive());
         return toDTO(departmentRepository.save(dept));
     }
@@ -59,10 +62,10 @@ public class DepartmentService {
     @Transactional
     public DepartmentDTO update(UUID id, DepartmentRequest req) {
         Department dept = departmentRepository.findById(id)
-                .orElseThrow(() -> new RuntimeException("Department not found"));
+                .orElseThrow(() -> new ResourceNotFoundException("Department not found"));
         dept.setName(req.getName());
         dept.setType(req.getType());
-        dept.setCode(req.getCode());
+        if (req.getCode() != null) dept.setCode(req.getCode());   // the screen never sends it; don't erase it
         dept.setDescription(req.getDescription());
         return toDTO(departmentRepository.save(dept));
     }
