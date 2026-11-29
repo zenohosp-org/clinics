@@ -1892,6 +1892,14 @@
     overflow: hidden;
 }
 
+/* The open list floats above the page (SearchableSelect renders it in a portal and places it from its field),
+   so a dialog's or table's scroll area can no longer cut it off. Popover layer: above dialogs. */
+.hms-select__dropdown.is-floating {
+    position: fixed;
+    right: auto;
+    z-index: var(--hms-z-popover);
+}
+
 .hms-select__search-row {
     padding: 8px 12px;
     border-bottom: 1px solid var(--hms-gray-100);

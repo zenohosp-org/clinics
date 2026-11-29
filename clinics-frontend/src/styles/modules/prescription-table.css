@@ -353,13 +353,6 @@
     background: #f0f7ff;
 }
 
-.hms-rx-row__cell .hms-select__dropdown {
-    z-index: 300;
-    min-width: 180px;
-    left: auto;
-    right: 0;
-}
-
 /* ── Delete button ───────────────────────────────────────────────────────── */
 
 .hms-rx-del-btn {
