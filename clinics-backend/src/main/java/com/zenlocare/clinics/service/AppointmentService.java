@@ -206,6 +206,8 @@ public class AppointmentService {
                 if (request.getPackageId() != null && doctor == null) {
                         throw new RuntimeException("A health-checkup appointment needs a doctor");
                 }
+                requireNoOtherOpenVisit(patient, request.getApptDate(),
+                                request.getType() != null ? request.getType() : Appointment.AppointmentType.OPD, null);
 
                 // Token number is NOT assigned at creation — the appointment starts in
                 // SCHEDULED with a null token. A token is allocated only when the front
@@ -260,6 +262,12 @@ public class AppointmentService {
                         return appointmentRepository.saveAndFlush(appointment);
                 } catch (org.springframework.dao.DataIntegrityViolationException e) {
                         String m = String.valueOf(e.getMostSpecificCause() != null ? e.getMostSpecificCause().getMessage() : e.getMessage());
+                        if (m.contains("ux_appointments_one_open_visit_per_day")) {
+                                // HMS V18: one open visit per patient per day, shared by both apps (same table).
+                                throw new com.zenlocare.clinics.exception.ConflictException(
+                                                "Patient already has an open appointment on this day (just booked at another desk). "
+                                                + "Refresh to see it.");
+                        }
                         if (m.contains("ex_appointments_doctor_slot")) {
                                 throw new com.zenlocare.clinics.exception.ConflictException(
                                                 "Slot collision detected for Doctor on the specified date and time.");
@@ -391,8 +399,9 @@ public class AppointmentService {
                                 appointment.setTokenNumber(numbers.token(appointment.getHospital().getId(),
                                                 appointment.getApptDate()));
                         }
-                } else {
-                        // SCHEDULED / CANCELLED / NO_SHOW → release token if held
+                } else if (status == Appointment.AppointmentStatus.SCHEDULED) {
+                        // Back to SCHEDULED (undo / reschedule): the number is released; re-entering the queue draws
+                        // a new one. CANCELLED / NO_SHOW keep their number: it is skipped and never reissued (HMS V18).
                         appointment.setTokenNumber(null);
                 }
 
@@ -449,6 +458,8 @@ public class AppointmentService {
                         appointment.setStatus(Appointment.AppointmentStatus.SCHEDULED);
                         appointment.setTokenNumber(null);
                 }
+                requireNoOtherOpenVisit(appointment.getPatient(), request.getApptDate(),
+                                request.getType() != null ? request.getType() : appointment.getType(), appointment.getId());
 
                 // Eagerly check slot collisions if doctor, date or time changed
                 UUID oldDocId = appointment.getDoctor() != null ? appointment.getDoctor().getId() : null;
@@ -581,34 +592,27 @@ public class AppointmentService {
         }
 
         /**
-         * Reset and re-number the entire today-queue for a hospital. Walks all of
-         * today's appointments in createdAt order, assigning 1..N to the token-
-         * eligible ones (CONFIRMED+) and clearing any token off the ineligible
-         * ones (SCHEDULED / CANCELLED / NO_SHOW). Useful after a busy morning
-         * where the natural confirmation order doesn't match arrival order any
-         * more — one click puts the queue back in chronological sequence.
+         * One open visit per patient per day — the rule HMS V18 put on the shared appointments table (unique index
+         * ux_appointments_one_open_visit_per_day). Emergencies are never blocked. This check names the open visit;
+         * the index decides when two desks race. There is no token renumbering: a token is never reissued.
          */
-        @Transactional
-        public int refreshTokensForToday(UUID hospitalId) {
-                LocalDate today = LocalDate.now();
-                // Clear first, then renumber: the (hospital, date, token) unique index would otherwise trip
-                // half-way through when a row takes a number another row still holds. Tokens drawn later
-                // today continue from the day's counter (numbering never derives from this list).
-                appointmentRepository.clearTokens(hospitalId, today);
-                List<Appointment> todays = appointmentRepository
-                                .findByHospitalIdAndApptDateOrderByCreatedAtAsc(hospitalId, today);
-
-                int counter = 1;
-                int assigned = 0;
-                for (Appointment a : todays) {
-                        if (TOKEN_ELIGIBLE_STATUSES.contains(a.getStatus()) && counter <= TOKEN_CAP_PER_DAY) {
-                                a.setTokenNumber(counter++);
-                                assigned++;
-                        } else {
-                                a.setTokenNumber(null);
-                        }
-                }
-                appointmentRepository.saveAll(todays);
-                return assigned;
+        private void requireNoOtherOpenVisit(Patient patient, LocalDate date, Appointment.AppointmentType type, UUID excludeId) {
+                if (patient == null || patient.getId() == null || date == null) return;
+                if (type == Appointment.AppointmentType.EMERGENCY) return;
+                appointmentRepository.findOpenVisitsForPatientOnDate(patient.getId(), date).stream()
+                                .filter(a -> excludeId == null || !excludeId.equals(a.getId()))
+                                .findFirst()
+                                .ifPresent(open -> {
+                                        StringBuilder m = new StringBuilder("Patient already has an open appointment — ");
+                                        m.append(open.getTokenNumber() != null ? "Token #" + open.getTokenNumber() : "no token issued yet");
+                                        if (open.getDoctor() != null && open.getDoctor().getUser() != null) {
+                                                m.append(" with Dr. ").append(open.getDoctor().getUser().getFirstName())
+                                                                .append(open.getDoctor().getUser().getLastName() != null ? " " + open.getDoctor().getUser().getLastName() : "");
+                                        }
+                                        if (open.getApptTime() != null) {
+                                                m.append(" at ").append(open.getApptTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")));
+                                        }
+                                        throw new com.zenlocare.clinics.exception.ConflictException(m.toString());
+                                });
         }
 }
