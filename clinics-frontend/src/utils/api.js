@@ -385,10 +385,6 @@ const appointmentsApi = {
   getById: async (id) => {
     const { data } = await api.get(`/appointments/${id}`);
     return data;
-  },
-  refreshTokens: async (hospitalId) => {
-    const { data } = await api.post(`/appointments/refresh-tokens`, null, { params: { hospitalId } });
-    return data;
   }
 };
 const specializationApi = {

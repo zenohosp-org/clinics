@@ -61,7 +61,7 @@ class ScheduledJobsLockedTest {
             names.put(name, m.getDeclaringClass().getSimpleName());
         }
         // Same names in HMS-backend: each job runs once across both apps and all instances.
-        assertEquals(Set.of("hms.invoice-sync", "hms.token-reset", "hms.prescription-expiry", "hms.claim-aging", "hms.outbox"),
+        assertEquals(Set.of("hms.invoice-sync", "hms.prescription-expiry", "hms.claim-aging", "hms.outbox"),
                 names.keySet());
     }
 }

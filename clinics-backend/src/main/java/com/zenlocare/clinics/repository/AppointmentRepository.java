@@ -65,41 +65,17 @@ public interface AppointmentRepository extends JpaRepository<Appointment, UUID> 
             @Param("from") LocalDate from,
             @Param("to") LocalDate to);
 
-    /**
-     * Highest token currently assigned in the hospital's today-queue. Used to
-     * pick the next number when an appointment transitions into a token-
-     * eligible status. Returns null when the queue is empty (caller treats
-     * null as zero → first token is 1).
-     */
-    /**
-     * Clears every token of a hospital's day before "Refresh Tokens" renumbers it, so the renumbering
-     * never trips the (hospital, date, token) unique index half-way through.
-     */
-    @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true, clearAutomatically = true)
-    @Query("UPDATE Appointment a SET a.tokenNumber = null WHERE a.hospital.id = :hospitalId AND a.apptDate = :apptDate "
-           + "AND a.tokenNumber IS NOT NULL")
-    int clearTokens(@Param("hospitalId") UUID hospitalId, @Param("apptDate") LocalDate apptDate);
-
-    /**
-     * Today's appointments for a hospital, ordered by booking time (createdAt
-     * ASC). Backs the "Refresh Tokens" operation — re-numbering walks this
-     * list and assigns 1..N in arrival order.
-     *
-     * Fetches createdBy + doctor.user eagerly so any downstream DTO mapping
-     * (or audit hook reading creator/doctor) won't blow up on a closed
-     * session. createdBy.role and doctor.user.role are listed explicitly
-     * because Spring Data's default @EntityGraph type is FETCH, which treats
-     * anything NOT listed as LAZY — even when the entity itself maps the
-     * field @ManyToOne(EAGER). Same trap that surfaced on PatientRecord.
-     */
-    @EntityGraph(attributePaths = {
-            "createdBy", "createdBy.role",
-            "doctor", "doctor.user", "doctor.user.role",
-            "patient"})
-    @Query("SELECT a FROM Appointment a WHERE a.hospital.id = :hospitalId AND a.apptDate = :apptDate " +
-           "ORDER BY a.createdAt ASC")
-    List<Appointment> findByHospitalIdAndApptDateOrderByCreatedAtAsc(
-            @Param("hospitalId") UUID hospitalId, @Param("apptDate") LocalDate apptDate);
+    /** The patient's open visits on a day, other than emergencies (HMS V18 one-open-visit rule). */
+    @EntityGraph(attributePaths = {"doctor", "doctor.user", "patient"})
+    @Query("SELECT a FROM Appointment a WHERE a.patient.id = :patientId AND a.apptDate = :apptDate "
+           + "AND a.status IN (com.zenlocare.clinics.entity.Appointment.AppointmentStatus.SCHEDULED,"
+           + "com.zenlocare.clinics.entity.Appointment.AppointmentStatus.CONFIRMED,"
+           + "com.zenlocare.clinics.entity.Appointment.AppointmentStatus.CHECKED_IN,"
+           + "com.zenlocare.clinics.entity.Appointment.AppointmentStatus.IN_PROGRESS) "
+           + "AND (a.type IS NULL OR a.type <> com.zenlocare.clinics.entity.Appointment.AppointmentType.EMERGENCY) "
+           + "ORDER BY a.apptTime ASC")
+    List<Appointment> findOpenVisitsForPatientOnDate(@Param("patientId") Integer patientId,
+                                                     @Param("apptDate") LocalDate apptDate);
 
     /**
      * findById variant that eagerly hydrates the relations AppointmentDto.fromEntity

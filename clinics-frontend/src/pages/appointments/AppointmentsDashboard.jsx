@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import useIdempotencyKey from "@/hooks/useIdempotencyKey";
 import { useNavigate, useLocation } from "react-router-dom";
-import { Calendar as CalendarIcon, Plus, ChevronLeft, ChevronRight, MoreHorizontal, CheckCircle2, XCircle, AlertCircle, AlertTriangle, LogIn, Loader2, PlayCircle, BedDouble, HeartPulse, Search, RefreshCw, Stethoscope, Activity, FlaskConical, Printer, Undo } from "lucide-react";
+import { Calendar as CalendarIcon, Plus, ChevronLeft, ChevronRight, MoreHorizontal, CheckCircle2, XCircle, AlertCircle, AlertTriangle, LogIn, PlayCircle, BedDouble, HeartPulse, Search, Stethoscope, Activity, FlaskConical, Printer, Undo } from "lucide-react";
 import ConsultationModal from "@/components/modals/ConsultationModal";
 import VitalsModal from "@/components/modals/VitalsModal";
 import ExternalResultsModal from "@/components/modals/ExternalResultsModal";
@@ -664,24 +664,7 @@ function AppointmentsDashboard() {
     }
   };
 
-  const [isRefreshingTokens, setIsRefreshingTokens] = useState(false);
-  const handleRefreshTokens = async () => {
-    if (!user?.hospitalId) return;
-    const ok = window.confirm(
-      "Refresh today's tokens?\n\nThis will renumber all of today's confirmed-and-later appointments starting from 1, in booking-time order. SCHEDULED, CANCELLED and NO_SHOW rows lose their token."
-    );
-    if (!ok) return;
-    setIsRefreshingTokens(true);
-    try {
-      const res = await appointmentsApi.refreshTokens(user.hospitalId);
-      notify(`Renumbered ${res?.assigned ?? 0} appointment${res?.assigned === 1 ? "" : "s"} from 1`, "success");
-      loadData();
-    } catch (err) {
-      notify(err?.response?.data?.message || "Failed to refresh tokens", "error");
-    } finally {
-      setIsRefreshingTokens(false);
-    }
-  };
+  // No token reset: a token, once issued, is never renumbered or reissued (shared with HMS).
   useEffect(() => {
     setApptPage(1);
   }, [listFilter, selectedDoctorId]);
@@ -993,17 +976,6 @@ function AppointmentsDashboard() {
                 </button>
               ))}
               </div>
-            </div>
-            <div style={{ marginLeft: "auto" }}>
-              <button
-                onClick={handleRefreshTokens}
-                disabled={isRefreshingTokens}
-                title="Renumber today's tokens starting from 1, in booking order"
-                className="hms-appt-refresh-tokens"
-              >
-                {isRefreshingTokens ? <Loader2 className="w-4 h-4 zu-spinner" /> : <RefreshCw className="w-4 h-4" />}
-                <span>Reset Token #</span>
-              </button>
             </div>
           </div>
         )}
