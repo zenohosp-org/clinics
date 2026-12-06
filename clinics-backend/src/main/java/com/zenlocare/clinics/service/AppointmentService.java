@@ -193,6 +193,10 @@ public class AppointmentService {
                                 ? apptTime.plusMinutes(doctor.getSlotDurationMin() != null ? doctor.getSlotDurationMin() : 15)
                                 : apptTime.plusMinutes(15);
 
+                // The patient first: a second open visit the same day is the real reason to refuse (HMS V18).
+                requireNoOtherOpenVisit(patient, request.getApptDate(),
+                                request.getType() != null ? request.getType() : Appointment.AppointmentType.OPD, null);
+
                 // Check for slot collisions (only when doctor is assigned). This gives the friendly message;
                 // the database's exclusion constraint (V15 ex_appointments_doctor_slot) is the invariant and
                 // decides when two bookings race — see the saveAndFlush below.
@@ -200,14 +204,12 @@ public class AppointmentService {
                         long overlappingCount = appointmentRepository.countOverlappingAppointments(
                                         doctor.getId(), request.getApptDate(), apptTime, apptEndTime);
                         if (overlappingCount > 0) {
-                                throw new RuntimeException("Slot collision detected for Doctor on the specified date and time.");
+                                throw new com.zenlocare.clinics.exception.ConflictException("Slot collision detected for Doctor on the specified date and time.");
                         }
                 }
                 if (request.getPackageId() != null && doctor == null) {
                         throw new RuntimeException("A health-checkup appointment needs a doctor");
                 }
-                requireNoOtherOpenVisit(patient, request.getApptDate(),
-                                request.getType() != null ? request.getType() : Appointment.AppointmentType.OPD, null);
 
                 // Token number is NOT assigned at creation — the appointment starts in
                 // SCHEDULED with a null token. A token is allocated only when the front
@@ -487,7 +489,7 @@ public class AppointmentService {
                         long overlappingCount = appointmentRepository.countOverlappingAppointmentsExcludeSelf(
                                         newDocId, newDate, newTime, apptEndTime, appointment.getId());
                         if (overlappingCount > 0) {
-                                throw new RuntimeException("Slot collision detected for Doctor on the specified date and time.");
+                                throw new com.zenlocare.clinics.exception.ConflictException("Slot collision detected for Doctor on the specified date and time.");
                         }
                 }
 
